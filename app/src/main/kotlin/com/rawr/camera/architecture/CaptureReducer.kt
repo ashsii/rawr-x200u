@@ -1,6 +1,8 @@
 package com.rawr.camera.architecture
 
 import com.rawr.camera.model.*
+import com.rawr.camera.settings.model.VIDEO_FPS_CHOICES
+import com.rawr.camera.settings.model.videoFpsOrDefault
 
 /** Pure reducer for presentation-only capture-screen state. */
 object CaptureReducer {
@@ -20,12 +22,15 @@ object CaptureReducer {
                 multiframeAlgorithm = action.multiframeAlgorithm,
                 captureMode = action.captureMode,
                 videoResolution = action.videoResolution,
-                videoFps = action.videoFps.coerceVideoFps(),
+                videoRearFps = videoFpsOrDefault(action.videoFps),
+                videoFrontFps = videoFpsOrDefault(action.videoFrontFps),
                 videoLogEnabled = action.videoLogEnabled,
                 videoAspect = action.videoAspect,
                 photoAspect = action.photoAspect,
                 selfTimer = action.selfTimer,
                 flashMode = action.flashMode,
+                videoTorch = action.videoTorch,
+                screenFlash = action.screenFlash,
                 // A restored preference never resumes a mid-flight countdown.
                 selfTimerRemainingMs = null
             )
@@ -34,6 +39,12 @@ object CaptureReducer {
         is SetFlashMode -> state.copy(flashMode = action.mode)
 
         is SetVideoTorch -> state.copy(videoTorch = action.on)
+
+        is SetScreenFlash -> when {
+            !state.frontFacing -> state
+            state.captureMode == CaptureMode.Video -> state.copy(screenFlash = state.screenFlash.copy(video = action.on))
+            else -> state.copy(screenFlash = state.screenFlash.copy(photo = action.on))
+        }
 
         is SetOrientation -> {
             state.copy(orientation = action.value)
@@ -119,7 +130,9 @@ object CaptureReducer {
         ToggleVideoLog -> if (state.captureMode == CaptureMode.Video) state.copy(videoLogEnabled = !state.videoLogEnabled) else state
 
         CycleVideoFps -> {
-            state.copy(videoFps = if (state.videoFps == 24) 30 else 24)
+            val next = (VIDEO_FPS_CHOICES.indexOf(state.videoFps) + 1) % VIDEO_FPS_CHOICES.size
+            if (state.frontFacing) state.copy(videoFrontFps = VIDEO_FPS_CHOICES[next])
+            else state.copy(videoRearFps = VIDEO_FPS_CHOICES[next])
         }
 
         CycleSelfTimer -> {
@@ -223,8 +236,6 @@ object CaptureReducer {
             state.copy(focus = state.focus.copy(selectorOpen = false))
         }
     }
-
-    private fun Int.coerceVideoFps(): Int = if (this == 24 || this == 30) this else 30
 
     private fun CaptureUiState.toggleScope(scope: ScopeType): CaptureUiState {
         val active = if (scope in activeScopes) activeScopes - scope else activeScopes + scope

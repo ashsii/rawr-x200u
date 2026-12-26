@@ -19,12 +19,15 @@ data class RestoreCapturePreferences(
     val videoResolution: com.rawr.camera.video.VideoResolutionMode =
         com.rawr.camera.video.VideoResolutionMode.HD1080,
     val videoFps: Int = 30,
+    val videoFrontFps: Int = videoFps,
     val videoLogEnabled: Boolean = false,
     val videoAspect: com.rawr.camera.video.VideoAspect = com.rawr.camera.video.VideoAspect.Native,
     val photoAspect: com.rawr.camera.model.PhotoAspect = com.rawr.camera.model.PhotoAspect.Native,
     val selfTimer: com.rawr.camera.settings.model.SelfTimer =
         com.rawr.camera.settings.model.SelfTimer.Off,
-    val flashMode: com.rawr.camera.settings.model.FlashMode = com.rawr.camera.settings.model.FlashMode.Off
+    val flashMode: com.rawr.camera.settings.model.FlashMode = com.rawr.camera.settings.model.FlashMode.Off,
+    val videoTorch: Boolean = false,
+    val screenFlash: com.rawr.camera.settings.model.ScreenFlashSettings = com.rawr.camera.settings.model.ScreenFlashSettings()
 ) : PresentationCaptureAction
 
 data class SetOrientation(val value: Orientation) : PresentationCaptureAction
@@ -32,6 +35,8 @@ data class SetOrientation(val value: Orientation) : PresentationCaptureAction
 data class SetFlashMode(val mode: com.rawr.camera.settings.model.FlashMode) : PresentationCaptureAction
 
 data class SetVideoTorch(val on: Boolean) : PresentationCaptureAction
+
+data class SetScreenFlash(val on: Boolean) : PresentationCaptureAction
 
 data object CycleOutputFormat : PresentationCaptureAction
 

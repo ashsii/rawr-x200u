@@ -34,6 +34,7 @@ import com.rawr.camera.architecture.CaptureDispatch
 import com.rawr.camera.architecture.CycleOutputFormat
 import com.rawr.camera.architecture.CycleSelfTimer
 import com.rawr.camera.architecture.SetFlashMode
+import com.rawr.camera.architecture.SetScreenFlash
 import com.rawr.camera.architecture.SetVideoTorch
 import com.rawr.camera.model.CaptureMode
 import com.rawr.camera.model.CaptureUiState
@@ -219,8 +220,8 @@ private fun SelfTimerTopBarChoice(
 }
 
 /**
- * Flash for stills or the video torch. A tap in Photo cycles Off, On, Auto; a long press lights the torch or puts it
- * out. Video has only the torch, so a tap or a long press switches it.
+ * Front: toggle the display light for the current mode. Rear: a tap in Photo cycles Off, On, Auto;
+ * a long press toggles the torch. Video has only the torch.
  */
 @Composable
 private fun FlashTopBarButton(
@@ -231,28 +232,40 @@ private fun FlashTopBarButton(
 ) {
     val haptics = LocalCaptureHaptics.current
     val video = state.captureMode == CaptureMode.Video
-    val label = if (video) (if (state.videoTorch) "TORCH" else "OFF") else state.flashMode.label.uppercase()
-    val lit = if (video) state.videoTorch else state.flashMode != com.rawr.camera.settings.model.FlashMode.Off
-    val toggleTorch = {
-        if (video) dispatch(SetVideoTorch(!state.videoTorch))
-        else dispatch(SetFlashMode(state.flashMode.longPressed()))
+    val screen = state.frontFacing
+    val label = when {
+        screen -> if (state.screenFlashEnabled) "SCREEN" else "OFF"
+        video -> if (state.videoTorch) "TORCH" else "OFF"
+        else -> state.flashMode.label.uppercase()
+    }
+    val lit = state.screenFlashEnabled || state.hardwareFlashMode != 0
+    fun toggle(hold: Boolean) {
+        when {
+            screen -> dispatch(SetScreenFlash(!state.screenFlashEnabled))
+            video -> dispatch(SetVideoTorch(!state.videoTorch))
+            else -> dispatch(SetFlashMode(if (hold) state.flashMode.longPressed() else state.flashMode.tapped()))
+        }
     }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
         modifier = Modifier.size(48.dp).testTag(CaptureTestTags.TOPBAR_FLASH)
             .semantics {
-                contentDescription = if (video) "Torch $label. Tap to switch." else "Flash $label. Tap to change. Hold for the torch."
+                contentDescription = when {
+                    screen -> "Screen flash ${if (lit) "on" else "off"}. Tap to switch."
+                    video -> "Torch $label. Tap to switch."
+                    else -> "Flash $label. Tap to change. Hold for the torch."
+                }
             }
             .captureCombinedClickable(
                 shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
                 enabled = enabled,
                 role = Role.Button,
-                onLongClickLabel = "Torch",
-                onLongClick = { haptics.longPress(); toggleTorch() },
+                onLongClickLabel = if (screen) "Screen flash" else "Torch",
+                onLongClick = { haptics.longPress(); toggle(true) },
                 onClick = {
                     haptics.selection()
-                    if (video) toggleTorch() else dispatch(SetFlashMode(state.flashMode.tapped()))
+                    toggle(false)
                 }
             )
     ) {

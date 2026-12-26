@@ -427,7 +427,69 @@ class CaptureLayoutTest {
         assertEquals(0, controller.state.value.vibrance)
     }
 
-    /** Hold until the cell arms, then drag sideways and let go. */
+    @Test fun frontScreenFlashStaysOnInTheViewfinderBeforeAndAfterCapture() {
+        var state by mutableStateOf(controller.state.value.copy(frontFacing = true))
+        val foreground = com.rawr.camera.integration.CaptureForeground()
+        foreground.resume(this)
+        lateinit var window: android.view.Window
+        compose.setContent {
+            window = requireNotNull(androidx.activity.compose.LocalActivity.current).window
+            var light by androidx.compose.runtime.remember {
+                mutableStateOf<com.rawr.camera.integration.ScreenLight?>(null)
+            }
+            androidx.compose.runtime.LaunchedEffect(Unit) {
+                com.rawr.camera.integration.screenLights(
+                    androidx.compose.runtime.snapshotFlow { state.screenFlashEnabled }, foreground
+                ).collect { light = it }
+            }
+            ScreenFlashHost(window, light) {
+                CaptureTheme {
+                    CaptureScreen(state, { action ->
+                        if (action is com.rawr.camera.architecture.PresentationCaptureAction)
+                            state = com.rawr.camera.architecture.CaptureReducer.reduce(state, action)
+                    }, videoControls = videoControls)
+                }
+            }
+        }
+        val original = compose.runOnIdle { window.attributes.screenBrightness }
+        val flash = compose.onNodeWithTag(CaptureTestTags.TOPBAR_FLASH)
+        val overlay = compose.onNodeWithTag(CaptureTestTags.SCREEN_FLASH)
+        flash.performClick()
+        compose.runOnIdle {
+            assertTrue(state.screenFlashEnabled)
+            assertEquals(0, state.hardwareFlashMode)
+            assertEquals(1f, window.attributes.screenBrightness)
+        }
+        overlay.assertIsDisplayed()
+        compose.runOnIdle { state = state.copy(captureFlash = true) }
+        overlay.assertIsDisplayed()
+        compose.runOnIdle {
+            state = state.copy(captureFlash = false)
+        }
+        overlay.assertIsDisplayed()
+        compose.runOnIdle { state = state.copy(captureMode = CaptureMode.Video) }
+        overlay.assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(original, window.attributes.screenBrightness)
+            assertEquals(false, state.screenFlashEnabled)
+        }
+        flash.performClick()
+        compose.runOnIdle {
+            assertTrue(state.screenFlashEnabled)
+            assertEquals(false, state.videoTorch)
+            assertEquals(1f, window.attributes.screenBrightness)
+        }
+        overlay.assertIsDisplayed()
+        compose.onNodeWithTag(CaptureTestTags.VIDEO_RECORD).assertIsDisplayed().assertHasClickAction()
+        compose.runOnIdle { videoControls = VideoControlState(recording = true) }
+        overlay.assertIsDisplayed()
+        compose.runOnIdle { videoControls = VideoControlState(recording = false) }
+        overlay.assertIsDisplayed()
+        compose.runOnIdle { state = state.copy(frontFacing = false) }
+        overlay.assertDoesNotExist()
+        compose.runOnIdle { assertEquals(original, window.attributes.screenBrightness) }
+    }
+
     @Test fun theFlashButtonCyclesOnTapAndLightsTheTorchOnLongPress() {
         showCapture()
         val flash = compose.onNodeWithTag(CaptureTestTags.TOPBAR_FLASH)
@@ -821,7 +883,11 @@ class CaptureLayoutTest {
         assertEquals(multiframeCenter, resolution.fetchSemanticsNode().boundsInRoot.center)
         assertEquals(filmCenter, fps.fetchSemanticsNode().boundsInRoot.center)
         fps.performClick()
+        assertEquals(60, controller.state.value.videoFps)
+        fps.performClick()
         assertEquals(24, controller.state.value.videoFps)
+        fps.performClick()
+        assertEquals(30, controller.state.value.videoFps)
         repeat(2) { resolution.performClick() }
         assertEquals(photo, viewfinder.fetchSemanticsNode().boundsInRoot)
         assertEquals(before, rail.fetchSemanticsNode().boundsInRoot)

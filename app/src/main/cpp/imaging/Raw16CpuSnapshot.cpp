@@ -232,8 +232,11 @@ std::optional<RawPixelFormat> rawPixelFormatOf(AImage* image) noexcept {
     return std::nullopt;
 }
 
-std::optional<std::array<float, 4>> sampleRawBlackFloor(AImage* image, AHardwareBuffer* ahb,
-                                                        int acquireFenceFd, int cfa) {
+namespace {
+// Runs read(source) on a live CPU-readable frame; nullopt when the frame can't be read.
+template <typename Read>
+auto readLiveFrame(AImage* image, AHardwareBuffer* ahb, int acquireFenceFd, const Read& read)
+    -> decltype(read(std::declval<const RawPixelSource&>())) {
     if (!image || !ahb) return std::nullopt;
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(ahb, &desc);
@@ -246,12 +249,25 @@ std::optional<std::array<float, 4>> sampleRawBlackFloor(AImage* image, AHardware
     void* address = nullptr;
     if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, fence, nullptr, &address) != 0)
         return std::nullopt;
-    const auto result = rawBlackFloor({static_cast<const uint8_t*>(address), *format, desc.width, desc.height,
-                                      static_cast<size_t>(stride)}, cfa);
+    const auto result = read(RawPixelSource{static_cast<const uint8_t*>(address), *format, desc.width, desc.height,
+                                            static_cast<size_t>(stride)});
     int releaseFence = -1;
     const int unlocked = AHardwareBuffer_unlock(ahb, &releaseFence);
     if (releaseFence >= 0) close(releaseFence);
-    return unlocked == 0 ? result : std::nullopt;
+    if (unlocked != 0) return std::nullopt;
+    return result;
+}
+}  // namespace
+
+std::optional<std::array<float, 4>> sampleRawBlackFloor(AImage* image, AHardwareBuffer* ahb,
+                                                        int acquireFenceFd, int cfa) {
+    return readLiveFrame(image, ahb, acquireFenceFd,
+                         [cfa](const RawPixelSource& source) { return rawBlackFloor(source, cfa); });
+}
+
+std::optional<uint16_t> sampleRawMaximum(AImage* image, AHardwareBuffer* ahb, int acquireFenceFd) {
+    return readLiveFrame(image, ahb, acquireFenceFd,
+                         [](const RawPixelSource& source) { return rawSampledMaximum(source); });
 }
 
 std::string sampleRawContentStats(AImage* image, AHardwareBuffer* ahb, int acquireFenceFd,

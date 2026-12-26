@@ -20,7 +20,8 @@ void check(VkResult r, const char* what) {
 }
 }  // namespace
 VideoOutput::~VideoOutput() { stop(); }
-bool VideoOutput::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint32_t height, uint32_t bitDepth) {
+bool VideoOutput::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint32_t height, uint32_t bitDepth,
+                        bool highFps) {
     stop();
     const auto startedAt = std::chrono::steady_clock::now();
     const auto sinceStartMs = [&] {
@@ -28,6 +29,25 @@ bool VideoOutput::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint32
     };
     if (!javaSurface || !context_.device() || width == 0 || height == 0 || (bitDepth != 8 && bitDepth != 10))
         return false;
+    const VkFormat preferred = preferredFormat(bitDepth, highFps);
+    if (tonemap::videoYuv(preferred)) {
+        try {
+            auto input = std::make_unique<YuvEncoderInput>(context_);
+            input->start(env, javaSurface, {width, height}, preferred);
+            yuv_ = std::move(input);
+            extent_ = {width, height};
+            outputFormat_ = preferred;
+            offeredFormats_ = std::string("imagewriter:") + outputFormatName();
+            swapchainMs_ = sinceStartMs();
+            timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            startedAtNs_ = int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+            return true;
+        } catch (const std::exception& error) {
+            __android_log_print(ANDROID_LOG_WARN, "RawrNativeVideo", "VIDEO_YUV_FALLBACK %s", error.what());
+            yuv_.reset();
+        }
+    }
     try {
         window_ = ANativeWindow_fromSurface(env, javaSurface);
         if (!window_) throw std::runtime_error("video ANativeWindow unavailable");
@@ -135,7 +155,10 @@ bool VideoOutput::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint32
         throw;
     }
 }
-VkFormat VideoOutput::preferredFormat(uint32_t bitDepth) const {
+VkFormat VideoOutput::preferredFormat(uint32_t bitDepth, bool highFps) const {
+    // The linear AHB import is Adreno-specific. Keep the Surface path elsewhere.
+    if (highFps && context_.gpuVendor() == vulkan::GpuVendor::Adreno)
+        return bitDepth == 8 ? VK_FORMAT_G8_B8R8_2PLANE_420_UNORM : VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
     const VkFormat format = bitDepth == 8                            ? VK_FORMAT_R8G8B8A8_UNORM
                             : context_.storageImageExtendedFormats() ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
                                                                      : VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -148,7 +171,8 @@ VkFormat VideoOutput::preferredFormat(uint32_t bitDepth) const {
 void VideoOutput::stop() noexcept {
     const VkDevice device = context_.device();
     if (device) {
-        if (swapchain_) (void)context_.waitIdle();
+        if (ready()) (void)context_.waitIdle();
+        yuv_.reset();
         for (auto& view : views_)
             if (view) vkDestroyImageView(device, view, nullptr);
         for (auto& semaphore : available_)
@@ -172,14 +196,16 @@ void VideoOutput::stop() noexcept {
 }
 bool VideoOutput::acquire(uint32_t frameSlot, uint32_t* imageIndex) {
     if (!ready() || frameSlot >= available_.size()) return false;
+    if (yuv_) return yuv_->acquire(imageIndex);
     const VkResult result = vkAcquireNextImageKHR(context_.device(), swapchain_, kEncoderAcquireWaitNs,
                                                   available_[frameSlot], VK_NULL_HANDLE, imageIndex);
     if (result == VK_NOT_READY || result == VK_TIMEOUT) return false;
     check(result, "video acquire");
     return true;
 }
-bool VideoOutput::stampsPresentTime() const noexcept { return context_.displayTimingEnabled(); }
+bool VideoOutput::stampsPresentTime() const noexcept { return yuv_ || context_.displayTimingEnabled(); }
 VkResult VideoOutput::present(VkQueue queue, uint32_t frameSlot, uint32_t imageIndex, uint64_t presentTimeNs) {
+    if (yuv_) return yuv_->present(queue, imageIndex, presentTimeNs);
     VkPresentTimeGOOGLE time{};
     time.presentID = 0;
     time.desiredPresentTime = presentTimeNs;

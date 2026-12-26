@@ -32,10 +32,18 @@ class VideoProcessingResources final {
         float defringeStrength = 0.0f;
         // Image area without padded raw edges (lens profile image.cropEdges); empty = whole RAW.
         VideoKeptArea kept{};
+        bool highFps = false;
+        VkExtent2D monitorExtent() const noexcept {
+            // The overlay and scopes sample the viewfinder, not the file.
+            // Keep 1080p intact; avoid another 12 MP write on large fast takes.
+            if (highFps && (width > 1920 || height > 1440) && !((width | height) & 1u))
+                return {width / 2, height / 2};
+            return {width, height};
+        }
         bool operator==(const ProcessingKey& o) const noexcept {
             return width == o.width && height == o.height && rawWidth == o.rawWidth && rawHeight == o.rawHeight &&
                    outputFormat == o.outputFormat && fccSteps == o.fccSteps && defringeStrength == o.defringeStrength &&
-                   kept == o.kept;
+                   kept == o.kept && highFps == o.highFps;
         }
         bool operator!=(const ProcessingKey& o) const noexcept { return !(*this == o); }
         std::string describe() const {
@@ -83,6 +91,7 @@ class VideoProcessingResources final {
     void beginRecording();
     const char* rawStageMethod() const noexcept { return demosaic_ ? demosaic_->method() : "none"; }
     VkImageView monitorView(uint32_t slot) const noexcept { return monitor_[slot].view; }
+    VkExtent2D monitorExtent() const noexcept { return processingKey_.monitorExtent(); }
     VkImage monitorImage(uint32_t slot) const noexcept { return monitor_[slot].image; }
     void beginMonitorTiming(VkCommandBuffer command, uint32_t slot);
     void endMonitorTiming(VkCommandBuffer command, uint32_t slot);

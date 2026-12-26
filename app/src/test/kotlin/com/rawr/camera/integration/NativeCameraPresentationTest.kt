@@ -1,5 +1,6 @@
 package com.rawr.camera.integration
 
+import com.rawr.camera.architecture.CaptureTransitions
 import com.rawr.camera.model.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -165,11 +166,22 @@ class NativeCameraPresentationTest {
     }
 
     @Test
-    fun photoProjectionKeepsAbsoluteSpeeds() {
-        val projected = NativeCapabilityProjection.project(snapshot())
+    fun photoProjectionKeepsFineStepsBetweenThirdStopAnchorsAndSensorLimits() {
+        val projected = NativeCapabilityProjection.project(snapshot().copy(
+            exposureTimeMinNs = 4_600_000,
+            exposureTimeMaxNs = 10_800_000,
+            requestedExposureTimeNs = 7_800_000
+        ))
+
+        val shutter = projected.capabilities.shutter
         assertTrue(projected.shutterAnglesDeg.isEmpty())
-        assertTrue(projected.shutterValuesNs.isNotEmpty())
-        assertTrue(projected.capabilities.shutter.initialCandidateId.startsWith("ss:"))
+        val speeds = projected.shutterValuesNs.values.toList()
+        assertEquals(4_600_000L, speeds.first())
+        assertEquals(10_800_000L, speeds.last())
+        assertEquals("ss:7812500", shutter.initialCandidateId) // 1/128 s
+        val anchors = shutter.candidates.indices.filter { shutter.candidates[it].id in shutter.magneticSnapAnchorIds }
+        assertTrue(anchors.size >= 2)
+        assertEquals(8, anchors[1] - anchors[0])
     }
 
     @Test
@@ -311,6 +323,73 @@ class NativeCameraPresentationTest {
     }
 
     @Test
+    fun flashUsesSensorFacingNotTheLensName() {
+        val presenter = NativeCaptureSnapshotPresentation()
+        val initial = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "main",
+            flashMode = com.rawr.camera.settings.model.FlashMode.On,
+            screenFlash = com.rawr.camera.settings.model.ScreenFlashSettings(photo = true))
+        val front = snapshot().copy(frontFacing = true)
+        val selfie = presenter.prepare(initial, front)!!.project(initial, 0, 0)
+        assertTrue(selfie.screenFlashEnabled)
+        assertEquals(0, selfie.hardwareFlashMode)
+        val rear = presenter.prepare(selfie, front.copy(generation = front.generation + 1, frontFacing = false))!!
+            .project(selfie, 0, 0)
+        assertFalse(rear.screenFlashEnabled)
+        assertEquals(2, rear.hardwareFlashMode)
+    }
+
+    @Test
+    fun shutterOnlyPriorityLocksSpeedOrAngleAndKeepsLiveIso() {
+        for (video in listOf(false, true)) {
+            val presenter = NativeCaptureSnapshotPresentation()
+            val initial = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "main",
+                captureMode = if (video) CaptureMode.Video else CaptureMode.Photo, videoRearFps = 30)
+            val native = snapshot().copy(
+                shutterPrioritySupported = true, isoPrioritySupported = false, videoMode = video, videoPreviewFps = 30,
+                shutterAngleChoices = listOf(NativeShutterAngleChoice(180.0, 16_666_666)),
+                requestedShutterAngleDegrees = if (video) 180.0 else null,
+                requestedExposureTimeNs = if (video) 16_666_666L else 7_812_500L,
+                exposureMode = 2, semanticExposureMode = 2, appliedSensitivity = 100
+            )
+            val held = presenter.prepare(initial, native)!!.project(initial, 0, 0)
+            val modes = held.capabilities.supportedExposureModes
+            assertEquals(ExposureMode.ShutterPriority,
+                CaptureTransitions.lockModeFor(ExposureParameter.Shutter, ExposureMode.Auto, modes))
+            assertEquals(ExposureMode.Manual, CaptureTransitions.lockModeFor(ExposureParameter.Iso, ExposureMode.Auto, modes))
+            val darker = presenter.prepare(held, native.copy(appliedSensitivity = 400))!!.project(held, 0, 0)
+            assertEquals(ExposureMode.ShutterPriority, darker.exposureControl.mode)
+            assertEquals(native.requestedExposureTimeNs,
+                presenter.exposureProjection!!.shutterValuesNs[darker.exposureControl.requestedShutterId])
+            assertFalse(CaptureTransitions.isParameterLocked(darker, ExposureParameter.Iso))
+            assertEquals("400", darker.exposureApplied.iso?.displayLabel)
+            assertEquals(ExposureMode.Auto,
+                CaptureTransitions.unlockModeFor(ExposureParameter.Shutter, darker.exposureControl.mode, modes))
+        }
+    }
+
+    @Test
+    fun restoredPhotoAndVideoRequestsReplaceHeldValuesOnContextChanges() {
+        val presenter = NativeCaptureSnapshotPresentation()
+        val initial = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "main")
+        val photo = snapshot().copy(semanticExposureMode = 3, requestedSensitivity = 800)
+        val first = presenter.prepare(initial, photo)!!.project(initial, 0, 0)
+        val switching = first.copy(captureMode = CaptureMode.Video, videoRearFps = 30)
+        val video = photo.copy(videoMode = true, videoPreviewFps = 30, requestedSensitivity = 200,
+            shutterAngleChoices = listOf(NativeShutterAngleChoice(180.0, 16666666)))
+        val recording = presenter.prepare(switching, video)!!.project(switching, 0, 0)
+        assertEquals("iso:200", recording.exposureControl.requestedIsoId)
+        val returning = recording.copy(captureMode = CaptureMode.Photo)
+        val restored = presenter.prepare(returning, photo)!!.project(returning, 0, 0)
+        assertEquals("iso:800", restored.exposureControl.requestedIsoId)
+        val shutter = photo.copy(semanticExposureMode = 2, requestedExposureTimeNs = 7_812_500)
+        val held = presenter.prepare(restored, shutter)!!.project(restored, 0, 0)
+        val limited = presenter.prepare(held, shutter.copy(generation = 8, exposureTimeMaxNs = 5_000_000,
+            requestedExposureTimeNs = 5_000_000))!!.project(held, 0, 0)
+        val wide = presenter.prepare(limited, shutter.copy(generation = 9))!!.project(limited, 0, 0)
+        assertEquals("ss:7812500", wide.exposureControl.requestedShutterId)
+    }
+
+    @Test
     fun nativeLensIsAdoptedWhenNothingOrAnUnknownLensIsSelected() {
         val lenses = listOf(LensCapability("14", "14", cameraId = "4"), LensCapability("35", "35", cameraId = "3"))
         val fresh = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "")
@@ -355,11 +434,47 @@ class NativeCameraPresentationTest {
     }
 
     @Test
+    fun videoAutoShutterUsesNearestPresetButMonitorKeepsAppliedSpeed() {
+        for (fps in listOf(24, 30, 60)) {
+            val initial = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "main",
+                captureMode = CaptureMode.Video, videoRearFps = fps)
+            val appliedNs = 900_000_000L / fps // 324°, closer to 360° than 270°
+            val native = snapshot().copy(videoMode = true, videoPreviewFps = fps, appliedExposureTimeNs = appliedNs,
+                shutterAngleChoices = listOf(
+                    NativeShutterAngleChoice(270.0, 750_000_000L / fps),
+                    NativeShutterAngleChoice(360.0, 1_000_000_000L / fps)
+                ))
+            val state = NativeCaptureSnapshotPresentation().prepare(initial, native)!!.project(initial, 0, 0)
+            val shutter = requireNotNull(state.exposureApplied.shutter)
+            assertEquals(ExposureFormat.formatShutterNs(appliedNs), shutter.displayLabel)
+            assertEquals("360°", state.capabilities.shutter.candidate(requireNotNull(shutter.sourceCandidateId))?.displayLabel)
+        }
+    }
+
+    @Test
+    fun fastDeviceAeUsesNearestPresetAndSwitchesToFrontFrameRate() {
+        val presenter = NativeCaptureSnapshotPresentation()
+        val initial = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "main",
+            captureMode = CaptureMode.Video, videoRearFps = 60, videoFrontFps = 30)
+        val native = snapshot().copy(videoMode = true, videoPreviewFps = 60, appliedExposureTimeNs = 2_777_775,
+            shutterAngleChoices = listOf(NativeShutterAngleChoice(45.0, 2_083_333), NativeShutterAngleChoice(90.0, 4_166_666)))
+        val accepted = presenter.prepare(initial, native)!!.project(initial, 0, 0)
+        assertEquals("1/360", accepted.exposureApplied.shutter?.displayLabel)
+        assertEquals("ssa:45", accepted.exposureApplied.shutter?.sourceCandidateId)
+        val front = native.copy(lensId = "self", frontFacing = true)
+        val switching = accepted.copy(selectedLensId = front.lensId)
+        val selfie = presenter.prepare(switching, front)!!.project(switching, 0, 0)
+        assertEquals(30, selfie.videoFps)
+        assertNull(presenter.prepare(selfie, front))
+        assertNotNull(presenter.prepare(selfie, front.copy(videoPreviewFps = 30)))
+    }
+
+    @Test
     fun videoGridWaitsForMatchingNativeModeAndFpsAndTracksChangedChoices() {
         val presenter = NativeCaptureSnapshotPresentation()
         val initial = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "main")
         val photo = presenter.prepare(initial, snapshot())!!.project(initial, 0, 0)
-        val video = photo.copy(captureMode = CaptureMode.Video, videoFps = 24)
+        val video = photo.copy(captureMode = CaptureMode.Video, videoRearFps = 24)
         assertNull(presenter.prepare(video, snapshot()))
         assertNull(presenter.exposureProjectionFor(video))
         val native = snapshot().copy(videoMode = true, videoPreviewFps = 24,
@@ -378,7 +493,7 @@ class NativeCameraPresentationTest {
         val presenter = NativeCaptureSnapshotPresentation()
         val initial = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "main")
         val prepared = presenter.prepare(initial, snapshot())!!
-        val changed = initial.copy(captureMode = CaptureMode.Video, videoFps = 24)
+        val changed = initial.copy(captureMode = CaptureMode.Video, videoRearFps = 24)
         assertSame(changed, prepared.project(changed, 0, 0))
         val retried = prepared.project(initial.copy(grid = GridMode.Thirds), 0, 0)
         assertEquals(GridMode.Thirds, retried.grid)
@@ -400,6 +515,16 @@ class NativeCameraPresentationTest {
         assertFalse(next.capabilities.manualWhiteBalanceSupported)
         assertTrue(WhiteBalanceMode.Daylight in next.capabilities.supportedWhiteBalanceModes)
         assertEquals(6400, presenter.exposureProjection!!.isoValues.values.max())
+    }
+
+    @Test
+    fun ultrawideIsoEndpointCanBeSelectedAndRestoredInPhotoAndVideo() {
+        val wide = snapshot().copy(sensitivityMin = 72, sensitivityMax = 12_800, requestedSensitivity = 12_800)
+        for (fps in listOf(null, 30)) {
+            val projection = NativeCapabilityProjection.project(wide, fps)
+            assertEquals(12_800, projection.isoValues["iso:12800"])
+            assertEquals("iso:12800", projection.capabilities.iso.initialCandidateId)
+        }
     }
 
     private fun snapshot() = NativeCameraUiSnapshot(

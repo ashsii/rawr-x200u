@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <tuple>
 
 #include "color/AutoKeyExposure.h"
 
@@ -54,6 +55,13 @@ struct Limits {
     float maxDigitalGainEv = 2.0f;
 };
 
+// What a flicker period means for Auto/I shutters at or above it.
+enum class FlickerSnap : int {
+    Whole = 0,  // always whole periods
+    Near = 1,   // only where a whole period is close by: no flicker found, and that costs next to nothing
+    Probe = 2,  // a little short of whole periods, for FlickerDetector to look again
+};
+
 struct SolveRequest {
     double exposure = 0.0;  // desired shutter(ns) x ISO, request coordinate
     Mode mode = Mode::Auto;
@@ -65,6 +73,7 @@ struct SolveRequest {
     // Mains flicker period (10 ms at 50 Hz, 8.33 ms at 60 Hz); 0 = none.
     // Auto/I shutters at or above one period snap to whole periods.
     std::int64_t flickerPeriodNs = 0;
+    FlickerSnap flickerSnap = FlickerSnap::Whole;
     Limits limits{};
 };
 
@@ -92,6 +101,31 @@ inline std::int64_t snapToFlicker(double shutterNs, std::int64_t periodNs, std::
     return std::clamp(snapped, minNs, maxNs);
 }
 
+// The longest video shutter stops just short of the frame (readout margin). Where
+// the frame is a whole number of periods, that is still flicker-free in practice.
+inline constexpr std::int64_t kFlickerSlackNs = 200'000;
+
+inline bool fillsFlickerPeriods(std::int64_t shutterNs, std::int64_t periodNs) noexcept {
+    if (periodNs <= 0 || shutterNs < periodNs) return false;
+    const auto over = shutterNs % periodNs;
+    return over == 0 || periodNs - over <= kFlickerSlackNs;
+}
+
+// Near: the most a shutter may be over whole periods and still drop to them
+// (30 for 33.1 ms, 40 for 41.5 ms; not 10 for 16.5 ms).
+inline constexpr double kNearFlickerRatio = 1.12;
+// Probe: the share of the lamp's ripple left in the picture. Enough to measure
+// in half a second, faint to look at.
+inline constexpr double kProbeLeftover = 0.10;
+
+inline std::int64_t flickerProbeShutter(std::int64_t shutterNs, std::int64_t periodNs, std::int64_t minNs) noexcept {
+    if (periodNs <= 0 || shutterNs < periodNs) return shutterNs;
+    constexpr double kPi = 3.14159265358979323846;
+    const double periods = double(std::llround(double(shutterNs) / double(periodNs)));
+    const double shortBy = std::asin(std::min(1.0, kProbeLeftover * kPi * periods)) / kPi;
+    return std::clamp(std::int64_t((periods - shortBy) * double(periodNs)), std::min(minNs, shutterNs), shutterNs);
+}
+
 // Distributes `exposure` over shutter, analog ISO and digital gain.
 inline Solution solve(const SolveRequest& r) noexcept {
     const Limits& l = r.limits;
@@ -100,6 +134,13 @@ inline Solution solve(const SolveRequest& r) noexcept {
     const auto tMin = std::max<std::int64_t>(1, l.shutterMinNs);
     const auto tMax = std::max(tMin, l.shutterMaxNs);
     const double e = std::max(1.0, r.exposure);
+    const auto snap = [&](double shutterNs, std::int64_t maxNs) {
+        const bool fills = shutterNs > double(tMax) - 1.0 && fillsFlickerPeriods(tMax, r.flickerPeriodNs);
+        const auto whole = fills ? tMax : snapToFlicker(shutterNs, r.flickerPeriodNs, tMin, maxNs);
+        if (r.flickerSnap == FlickerSnap::Near && shutterNs > double(whole) * kNearFlickerRatio)
+            return std::clamp<std::int64_t>(std::llround(shutterNs), tMin, maxNs);
+        return r.flickerSnap == FlickerSnap::Probe ? flickerProbeShutter(whole, r.flickerPeriodNs, tMin) : whole;
+    };
     double shutter = 0.0;
     switch (r.mode) {
         case Mode::ShutterPriority:
@@ -109,7 +150,7 @@ inline Solution solve(const SolveRequest& r) noexcept {
             // The user's ISO sets the shutter; past analog it is digital gain.
             const double iso = std::clamp<double>(r.lockedIso > 0 ? r.lockedIso : isoMin, isoMin,
                                                   std::max<double>(isoMin, l.isoMax));
-            shutter = double(snapToFlicker(e / iso, r.flickerPeriodNs, tMin, tMax));
+            shutter = double(snap(e / iso, tMax));
             break;
         }
         case Mode::Auto: {
@@ -126,7 +167,7 @@ inline Solution solve(const SolveRequest& r) noexcept {
             shutter = std::clamp(shutter * std::exp2(-std::max(0.0, double(r.balanceEv))), double(tMin), cap);
             // Never longer than the light needs at minimum ISO.
             shutter = std::min(shutter, std::max(double(tMin), e / isoMin));
-            shutter = double(snapToFlicker(shutter, r.flickerPeriodNs, tMin, std::int64_t(cap)));
+            shutter = double(snap(shutter, std::int64_t(cap)));
             break;
         }
     }
@@ -487,6 +528,7 @@ struct Settings {
     std::int64_t lockedShutterNs = 0;
     // 0: no snapping; else the mains period.
     std::int64_t flickerPeriodNs = 0;
+    FlickerSnap flickerSnap = FlickerSnap::Whole;
     Limits limits{};
     // Highlight headroom, up to this much: the sensor runs under the shown
     // exposure by what the highlights need (as Camera2 AE does with its
@@ -498,6 +540,17 @@ struct Settings {
     // falls with this time constant.
     float headroomFallTauSec = 0.3f;
 };
+
+// Whether two settings divide an exposure over shutter and ISO alike.
+inline bool sameSplit(const Settings& a, const Settings& b) noexcept {
+    const auto key = [](const Settings& s) {
+        const Limits& l = s.limits;
+        return std::make_tuple(s.mode, s.balanceEv, s.lockedIso, s.lockedShutterNs, s.flickerPeriodNs, s.flickerSnap,
+                               l.isoMin, l.isoMax, l.isoAnalogMax, l.shutterMinNs, l.shutterMaxNs, l.shutterStartNs,
+                               l.maxDigitalGainEv);
+    };
+    return key(a) == key(b);
+}
 
 struct Step {
     Solution request;           // what to put on the repeating request
@@ -536,13 +589,22 @@ class Controller {
         if (!m) return std::nullopt;
         // Clamp the desire to what the sensor (+ digital cap) can deliver, so
         // the viewfinder never has to show an exposure the photo cannot get.
-        const auto reachable = solve(requestFor(m->desiredLogExposure - headroom, s)).logExposure() + headroom;
+        // A flicker probe is a passing detour: what is shown does not follow it.
+        Settings steady = s;
+        if (s.flickerSnap == FlickerSnap::Probe) steady.flickerSnap = FlickerSnap::Whole;
+        const auto reachable = solve(requestFor(m->desiredLogExposure - headroom, steady)).logExposure() + headroom;
         const double target = filter_.update(reachable, f.timestampNs, fp);
         Step step{solve(requestFor(target - headroom, s)), target, *m, headroom};
         // Requests only change by a visible-to-the-sensor amount; the
         // residual gain covers the rest exactly (no stream of tiny
         // re-submissions while the filter's tail settles).
-        if (last_ && std::abs(step.request.logExposure() - last_->request.logExposure()) < kRequestDeadbandEv &&
+        // New settings (anti-flicker, frame rate, limits, an S edit) can change
+        // the shutter and ISO without changing total exposure at all: the held
+        // request is only good for the settings it was solved with.
+        const bool sameSettings = sameSplit(s, settings_);
+        settings_ = s;
+        if (last_ && sameSettings &&
+            std::abs(step.request.logExposure() - last_->request.logExposure()) < kRequestDeadbandEv &&
             step.request.underexposed == last_->request.underexposed)
             step.request = last_->request;
         last_ = step;
@@ -605,6 +667,7 @@ class Controller {
         r.lockedIso = s.lockedIso;
         r.lockedShutterNs = s.lockedShutterNs;
         r.flickerPeriodNs = s.flickerPeriodNs;
+        r.flickerSnap = s.flickerSnap;
         r.limits = s.limits;
         return r;
     }
@@ -631,6 +694,7 @@ class Controller {
     std::array<TargetEntry, 1024> targets_{};  // ~34 s at 30 fps: covers a 200 MP burst and its hand-off
     std::size_t nextTarget_ = 0;
     std::optional<Step> last_;
+    Settings settings_;  // last_ was solved with these
     double headroom_ = 0.0;
     std::uint64_t headroomNs_ = 0;
 };

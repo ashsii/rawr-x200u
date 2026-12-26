@@ -55,7 +55,7 @@ enum class VideoAudioRoute(val wireValue: Int, val label: String) {
 
 /**
  * I-frame interval as a multiple of the recording frame rate, so it means the same
- * at 24 and 30 fps. [wireValue] is the interval in half-seconds; 0 = all-intra.
+ * at every frame rate. [wireValue] is the interval in half-seconds; 0 = all-intra.
  */
 enum class KeyframeInterval(val wireValue: Int, val label: String) {
     AllIntra(0, "All-I"),

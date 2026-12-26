@@ -209,7 +209,8 @@ void SessionEngine::setPersistentEngineEnabled(bool enabled) {
     capture_.multiframe().setPersistentEngineEnabled(enabled);
     LOGI("PERSISTENT_ENGINE enabled=%s", enabled ? "true" : "false");
 }
-uint32_t SessionEngine::prepareExperimentalMultiframe(uint32_t maxFrames, bool rextureLongFrame, bool quadMerge) {
+uint32_t SessionEngine::prepareExperimentalMultiframe(uint32_t maxFrames, bool rextureLongFrame, bool quadMerge,
+                                                      uint64_t litSinceNs) {
     // Long exposure (shutter past the viewfinder cap): the ZSL ring holds only
     // viewfinder frames, so the merge takes a burst
     // of post-shutter frames at that shutter (full-size stills below on a
@@ -242,7 +243,7 @@ uint32_t SessionEngine::prepareExperimentalMultiframe(uint32_t maxFrames, bool r
     auto* controller = cameraControls_.controller();
     std::unique_lock<std::mutex> lock(mu_);
     auto& multiframe = capture_.multiframe();
-    const uint32_t normalCount = multiframe.prepareExperimentalMultiframeOnShutter(limit);
+    const uint32_t normalCount = multiframe.prepareExperimentalMultiframeOnShutter(limit, litSinceNs);
     if (normalCount < 2u || !rextureLongFrame || limit < 3u || !controller) return normalCount;
     const auto base = multiframe.preparedReferenceMetadata();
     if (!base || base->sensitivity <= 0 || base->exposureTimeNs <= 0) return normalCount;

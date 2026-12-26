@@ -68,6 +68,7 @@ class StillCaptureCoordinator(
     private var closeWhenDrained: (() -> Unit)? = null
     private var closing = false
     private data class CaptureInput(val settings: SettingsValues, val captureTime: CaptureTime, val releaseAssets: () -> Unit,
+                                    val awaitLitFrames: (suspend () -> Long?)? = null,
                                     var frozenAssetId: String? = null,
                                     val gps: com.rawr.camera.location.CaptureGps? = null,
                                     val level: CaptureLevel? = null,
@@ -88,7 +89,7 @@ class StillCaptureCoordinator(
     // Called directly by the foreground shutter event, before dispatching provider
     // IO to the capture worker. Holds camera/process ownership across immediate Home.
     @Synchronized
-    fun enqueueCapture(format: CaptureOutputFormat) {
+    fun enqueueCapture(format: CaptureOutputFormat, awaitLitFrames: (suspend () -> Long?)? = null) {
         check(!closing) { "Capture coordinator is closing" }
         val requestedAtNs = android.os.SystemClock.elapsedRealtimeNanos()
         if (BuildConfig.DEBUG) Log.i(TAG, "CAPTURE_PRESS token=$requestedAtNs monoMs=${System.nanoTime() / 1e6} format=$format")
@@ -98,6 +99,7 @@ class StillCaptureCoordinator(
         val releaseAssets = com.rawr.camera.settings.preferences.CaptureLutPins.acquire(
             snapshot.userLutProfiles.firstOrNull { it.id == snapshot.selectedUserLutProfileId })
         queuedInputs.add(CaptureInput(snapshot, CaptureTime.snapshot(), releaseAssets,
+            awaitLitFrames = awaitLitFrames,
             gps = if (snapshot.locationTagging) gpsSnapshot() else null, level = levelSnapshot(),
             requestedAtNs = requestedAtNs, deviceRotationDegrees = preview.captureDeviceRotationDegrees))
         activeCaptures.incrementAndGet()
@@ -145,11 +147,12 @@ class StillCaptureCoordinator(
         closeWhenDrained?.also { closeWhenDrained = null }?.invoke()
     }
 
-    fun capture(format: CaptureOutputFormat): Long {
+    suspend fun capture(format: CaptureOutputFormat): Long {
         val input = checkNotNull(queuedInputs.poll()) { "Capture requires foreground admission" }
         var accepted = false
         try {
-            val id = captureInternal(format.jpeg, input)
+            val litSinceNs = input.awaitLitFrames?.let { it() ?: return 0L } ?: 0L
+            val id = captureInternal(format.jpeg, input, litSinceNs)
             accepted = id != 0L
             return id
         } finally {
@@ -163,7 +166,7 @@ class StillCaptureCoordinator(
         }
     }
 
-    private fun captureInternal(jpegEnabled: Boolean, input: CaptureInput): Long {
+    private fun captureInternal(jpegEnabled: Boolean, input: CaptureInput, litSinceNs: Long): Long {
         val now = input.captureTime.wallClockUnixMillis
         val workerStartedNs = if (BuildConfig.DEBUG) android.os.SystemClock.elapsedRealtimeNanos() else 0L
         if (BuildConfig.DEBUG) Log.i(TAG, "CAPTURE_TIMING stage=worker_start token=${input.requestedAtNs} " +
@@ -186,7 +189,8 @@ class StillCaptureCoordinator(
                 preview.prepareExperimentalMultiframe(
                     tuning.maxFrames,
                     current.multiframeRextureLongFrame && tuning.mergeAlgorithm == MultiframeMergeAlgorithm.Rexture,
-                    current.multiframeQuadMerge && tuning.mergeAlgorithm == MultiframeMergeAlgorithm.Rexture
+                    current.multiframeQuadMerge && tuning.mergeAlgorithm == MultiframeMergeAlgorithm.Rexture,
+                    litSinceNs
                 ).also { frames ->
                     check(frames >= 0) { "Full-resolution acquisition failed; no replacement capture was submitted" }
                 }.coerceAtMost(30)

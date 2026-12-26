@@ -4,6 +4,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import com.rawr.camera.integration.NativePreviewEngine
+import com.rawr.camera.settings.model.VIDEO_FPS_CHOICES
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -32,7 +33,7 @@ internal object VideoCapabilityProbe {
                     val size = outputModes.getJSONObject(index)
                     val width = size.getInt("width")
                     val height = size.getInt("height")
-                    for (fps in listOf(24, 30)) {
+                    for (fps in VIDEO_FPS_CHOICES) {
                         modes.put(
                             JSONObject()
                                 .put("width", width)

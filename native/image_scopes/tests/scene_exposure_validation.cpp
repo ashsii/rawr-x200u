@@ -153,13 +153,24 @@ int main() {
             // log2 precision may round a sample differently; the mean must match.
             require(std::abs(double(gpu.frameLogSum) - double(cpu.frameLogSum)) <= double(gpu.frameSamples) * 0.01,
                     "frame log sum differs from CPU reference");
+            float rowDiff = 0.0f;
+            for (std::uint32_t g = 0; g < kSceneRowGroups; ++g)
+                rowDiff = std::max(rowDiff, std::abs(gpu.rowLogEv[g] - cpu.rowLogEv[g]));
+            require(rowDiff <= 0.01f, "row group means differ from CPU reference");
+            // The clipped sky band at the top, then the ramp; the darkest samples stop at the floor.
+            const float clipEv = std::log2(clipLuma);
+            require(std::abs(gpu.rowLogEv[1] - clipEv) < 0.05f, "clipped rows must read the clip");
+            require(gpu.rowLogEv[40] < clipEv - 4.0f && gpu.rowLogEv[40] > clipEv - kSceneRowFloorEv,
+                    "row groups must follow the scene above the floor");
             const auto spot = measure(block, true);
+            for (std::uint32_t g = 0; g < kSceneRowGroups; ++g)
+                require(spot.rowLogEv[g] == gpu.rowLogEv[g], "row groups must not depend on a spot");
             require(spot.sampleCount < gpu.sampleCount / 10u && spot.sampleCount > 0, "spot must restrict the bins");
             require(spot.frameSamples == gpu.frameSamples && spot.frameLogSum == gpu.frameLogSum,
                     "the frame log sum must cover the whole frame under a spot");
             require(spot.focusSamples == gpu.focusSamples, "the focus bins must not depend on a spot");
-            std::cout << "SCENE_CHANNEL_PARITY block=" << block << " binDiff=" << diff << " frameLogMean="
-                      << *sceneFrameLogMeanEv(gpu) << "\n";
+            std::cout << "SCENE_CHANNEL_PARITY block=" << block << " binDiff=" << diff << " rowDiff=" << rowDiff
+                      << " frameLogMean=" << *sceneFrameLogMeanEv(gpu) << "\n";
         }
         for (std::uint32_t block : {4u, 2u}) {
             vk.beginCommands();

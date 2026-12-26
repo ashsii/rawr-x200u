@@ -2,6 +2,7 @@
 #include "pipeline/RingFillPolicy.h"
 
 #include "video/ContextKeptArea.h"
+#include "video/VideoCadence.h"
 
 #include <android/log.h>
 #include <sys/system_properties.h>
@@ -110,6 +111,7 @@ void FrameSubmitCoordinator::configure(const FrameSubmitConfiguration& config) {
     pipelineAuditMetadataCount_ = 0;
     capturePort_.configureMultiframe(config_.rawWidth, config_.rawHeight, config_.cfa);
     pipelineAuditPairCount_ = 0;
+    awaitingFirstPair_ = true;
     pipelineAuditSubmitCount_ = 0;
     metadataDiagnosticCount_ = 0;
     framePairer_->clear();
@@ -137,7 +139,11 @@ bool FrameSubmitCoordinator::videoActive() const noexcept {
 void FrameSubmitCoordinator::trimPairer() {
     // While a full-size still is in flight, hold its viewfinder copy (and the
     // frames behind it) until the still's late result pairs it.
-    const size_t maxImages = capturePort_.fullSizeStillPending() ? kMaxPairerImagesFullSize : kMaxPairerImages;
+    // At 60 fps a startup companion stream can delay metadata by more than
+    // one frame. Until the first pair detaches it, no GPU slots hold images.
+    const bool fastStart = awaitingFirstPair_ && videoModeFps_.load(std::memory_order_relaxed) > 30;
+    const size_t maxImages = capturePort_.fullSizeStillPending() || fastStart
+                                 ? kMaxPairerImagesLateResult : kMaxPairerImages;
     const uint64_t dropped = framePairer_->trim(maxImages, kMaxPairerMetadata);
     performanceTracker_.recordDropped(dropped);
     if (videoActive()) videoDropReasons_.pairer += dropped;
@@ -206,6 +212,7 @@ void FrameSubmitCoordinator::onRawFrame(rawrcam::imaging::RawFrameLease frame) {
 void FrameSubmitCoordinator::tryPair(uint64_t timestampNs) {
     rawrcam::imaging::MatchedFrame matched{};
     if (!framePairer_->takeMatched(timestampNs, &matched)) return;
+    awaitingFirstPair_ = false;
     pairedGeneration_.store(config_.generation, std::memory_order_release);
     rawrcam::diagnostics::RuntimeTraceRecorder::instance().record(
         rawrcam::diagnostics::RuntimeTraceStage::Paired, matched.timestampNs, matched.metadata.snapshot.frameOrdinal,
@@ -331,13 +338,21 @@ std::optional<FrameSubmitCoordinator::AcquiredSubmit> FrameSubmitCoordinator::ac
             vkCheck(preview, "video preview fence status");
     }
     const bool uiActive = uiPresentationActive_.load(std::memory_order_relaxed) || capturePort_.multiframeEnabled();
-    if (uiActive && !presentationPaused_ && !metadata.hidePreview && swapchainRenderer_.ready() && !slot->previewSubmitted) {
+    // The encoder image is already acquired. Only skip the monitor write,
+    // scopes and display submission, never the recording or its timestamps.
+    // Backpressure must not turn a missed encoder buffer into an extra
+    // full preview render. Limit those to the same monitor cadence too.
+    const bool fastVideo = videoModeFps_.load(std::memory_order_relaxed) > 30 && videoActive();
+    const bool skipMonitor = fastVideo && (!videoIndex || video::skipFastVideoMonitor(lastVideoMonitorNs_, params.timestampNs));
+    if (!skipMonitor && uiActive && !presentationPaused_ && !metadata.hidePreview && swapchainRenderer_.ready() &&
+        !slot->previewSubmitted) {
         uint32_t index = 0;
         const VkResult acquire = swapchainRenderer_.acquireNextImage(slot->imageAvailable, &index);
         trace.record(rawrcam::diagnostics::RuntimeTraceStage::SwapAcquire, params.timestampNs, metadata.frameOrdinal,
                      static_cast<int32_t>(slotIndex), metadata.exposureTimeNs, metadata.sensitivity, 0u, acquire);
         if (acquire == VK_SUCCESS || acquire == VK_SUBOPTIMAL_KHR) {
             swapIndex = index;
+            if (fastVideo) lastVideoMonitorNs_ = params.timestampNs;
         } else if (acquire == VK_NOT_READY || acquire == VK_TIMEOUT || acquire == VK_ERROR_OUT_OF_DATE_KHR) {
             if (acquire == VK_ERROR_OUT_OF_DATE_KHR) lifecyclePort_.notifySwapchainOutOfDate();
             if (videoIndex)
@@ -349,7 +364,7 @@ std::optional<FrameSubmitCoordinator::AcquiredSubmit> FrameSubmitCoordinator::ac
         } else {
             vkCheck(acquire, "vkAcquireNextImageKHR");
         }
-    } else if (videoIndex) {
+    } else if (videoIndex && !skipMonitor) {
         ++previewSkippedDuringVideo_;
     }
     if (!swapIndex && !videoIndex) {
@@ -548,8 +563,10 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         waits[waitCount] = slot->cameraAcquire;
         stages[waitCount++] = rawWaitStage;
     }
-    waits[waitCount] = videoOutput_->available(slotIndex);
-    stages[waitCount++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    if (!videoOutput_->directYuv()) {
+        waits[waitCount] = videoOutput_->available(slotIndex);
+        stages[waitCount++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
 
     // Each frame goes to the queue in three parts (demosaic, post, tonemap).
     VkCommandBuffer current = slot->videoCommand;
@@ -589,11 +606,16 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                              cameraToAp1, tone, performanceTracker_, acquired.swapIndex.has_value(), splitSubmit,
                              [&](VkCommandBuffer cmd, VkImageView view, uint32_t width, uint32_t height) {
                                  if (!diagnosticsPort_.sceneKeyMeteringEnabled()) return;
+                                 // Meter independently of presentation (also when the screen is
+                                 // paused). AE uses sensor timestamps and holds between samples.
+                                 if (videoModeFps_.load(std::memory_order_relaxed) > 30 &&
+                                     video::skipFastVideoMonitor(lastVideoMeterNs_, params.timestampNs)) return;
+                                 lastVideoMeterNs_ = params.timestampNs;
                                  // Spot and focus are on the full frame; the video image is its record crop.
                                  const auto* cc = metadata.cameraContext.get();
                                  const auto kept =
                                      cc ? rawrcam::video::contextKeptArea(config_.rawWidth, config_.rawHeight, *cc,
-                                                                          videoHighFps_.load(std::memory_order_relaxed))
+                                                                          videoModeFps_.load(std::memory_order_relaxed) > 30)
                                         : rawrcam::video::VideoKeptArea{};
                                  const auto crop = rawrcam::video::videoSourceRect(config_.rawWidth, config_.rawHeight,
                                                                                    width, height, kept);
@@ -633,7 +655,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         performanceTracker_.markFrameDone(current, slotIndex);
         vkCheck(vkEndCommandBuffer(current), "video end command");
         const VkSemaphore rendered = videoOutput_->rendered(slotIndex);
-        submitPart(current, &rendered, slot->fence);
+        submitPart(current, videoOutput_->directYuv() ? nullptr : &rendered, slot->fence);
     } catch (...) {
         // Earlier parts are already queued: retire the slot fence behind them
         // so the slot is not reused while they run.
@@ -662,7 +684,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                                              static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs)));
     }
     if (videoPresent == VK_SUCCESS || videoPresent == VK_SUBOPTIMAL_KHR)
-        ++videoSubmitted_;
+        videoFrameSubmitted();
     else {
         ++videoDrops_;
         ++videoDropReasons_.presentFail;
@@ -674,7 +696,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         vkCheck(vkResetCommandBuffer(slot->command, 0), "video monitor reset command");
         vkCheck(vkBeginCommandBuffer(slot->command, &begin), "video monitor begin command");
         videoOutput_->beginMonitorTiming(slot->command, slotIndex);
-        const auto extent = videoOutput_->extent();
+        const auto extent = videoOutput_->monitorExtent();
         resources_.recorder()->recordVideoScopes(slot->command, slotIndex, videoOutput_->monitorView(slotIndex),
                                                  videoOutput_->monitorImage(slotIndex), extent.width, extent.height,
                                                  config_.sensorOrientationDegrees, scopeDeviceRotationDegrees_);
@@ -810,7 +832,7 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
     recordInput.distortionCorrectionEnabled = distortionCorrectionEnabled_.load(std::memory_order_relaxed);
     recordInput.videoCropOutWidth = videoCropOutWidth_.load(std::memory_order_relaxed);
     recordInput.videoCropOutHeight = videoCropOutHeight_.load(std::memory_order_relaxed);
-    recordInput.videoHighFps = videoHighFps_.load(std::memory_order_relaxed);
+    recordInput.videoHighFps = videoModeFps_.load(std::memory_order_relaxed) > 30;
     recordInput.filmEnabled = filmSimEnabled_;
     recordInput.filmLook = filmLook_;
     recordInput.viewfinderDivisor = viewfinderDivisor_;
@@ -903,7 +925,7 @@ void FrameSubmitCoordinator::submitAndPresent(const SubmitParams& params, const 
         waits[waitCount] = slot->cameraAcquire;
         stages[waitCount++] = recorded.rawWaitStage;
     }
-    if (acquired.videoIndex && videoOutput_) {
+    if (acquired.videoIndex && videoOutput_ && !videoOutput_->directYuv()) {
         waits[waitCount] = videoOutput_->available(slotIndex);
         stages[waitCount++] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     }
@@ -918,7 +940,8 @@ void FrameSubmitCoordinator::submitAndPresent(const SubmitParams& params, const 
     std::array<VkSemaphore, 2> signals{};
     uint32_t signalCount = 0;
     if (acquired.swapIndex) signals[signalCount++] = slot->renderFinished;
-    if (acquired.videoIndex && videoOutput_) signals[signalCount++] = videoOutput_->rendered(slotIndex);
+    if (acquired.videoIndex && videoOutput_ && !videoOutput_->directYuv())
+        signals[signalCount++] = videoOutput_->rendered(slotIndex);
     si.signalSemaphoreCount = signalCount;
     si.pSignalSemaphores = signals.data();
     trace.record(rawrcam::diagnostics::RuntimeTraceStage::QueueSubmitBegin, params.timestampNs, metadata.frameOrdinal,
@@ -957,7 +980,7 @@ void FrameSubmitCoordinator::submitAndPresent(const SubmitParams& params, const 
                                       static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs)));
         }
         if (videoPresent == VK_SUCCESS || videoPresent == VK_SUBOPTIMAL_KHR)
-            ++videoSubmitted_;
+            videoFrameSubmitted();
         else {
             ++videoDrops_;
             ++videoDropReasons_.presentFail;
@@ -1086,6 +1109,17 @@ bool FrameSubmitCoordinator::submitAhb(uint64_t timestampNs, rawrcam::imaging::R
     if (metadata.cameraContext && metadata.cameraContext->guardStillExposure && !metadata.optimizedStillRequestId) {
         lifecyclePort_.observePreviewBlackFloor(metadata, rawrcam::imaging::sampleRawBlackFloor(
             imageLease, ahb, acquireFenceFd, int(metadata.cameraContext->rawPreviewCfa)));
+    }
+
+    // A session that forces the 14-bit readout is sampled until one frame proves it: with a 14-bit black level,
+    // frames that are really 10-bit would all render black (camera/VivoDcg14.h).
+    if (metadata.cameraContext && metadata.cameraContext->expects14Bit &&
+        metadata.cameraContext->cameraContextGeneration != rawDepthConfirmedGeneration_) {
+        const uint64_t generation = metadata.cameraContext->cameraContextGeneration;
+        if (const auto maximum = rawrcam::imaging::sampleRawMaximum(imageLease, ahb, acquireFenceFd)) {
+            if (*maximum > 1023u) rawDepthConfirmedGeneration_ = generation;
+            lifecyclePort_.observeRawMaximum(generation, *maximum);
+        }
     }
 
     // The CPU read below waits on the camera fence and touches the whole RAW

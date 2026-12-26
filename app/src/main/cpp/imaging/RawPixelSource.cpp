@@ -77,6 +77,19 @@ std::optional<std::array<float, 4>> rawBlackFloor(const RawPixelSource& source, 
     return floor;
 }
 
+std::optional<uint16_t> rawSampledMaximum(const RawPixelSource& source) {
+    if (!source.base || source.width < 2 || source.height < 2 ||
+        source.rowStrideBytes < minimumRowBytes(source.format, source.width)) return std::nullopt;
+    const uint32_t dx = std::max(2u, source.width / 64u / 2u * 2u);
+    const uint32_t dy = std::max(2u, source.height / 48u / 2u * 2u);
+    uint16_t maximum = 0;
+    for (uint32_t y = 0; y + 1 < source.height; y += dy)
+        for (uint32_t x = 0; x + 1 < source.width; x += dx)
+            for (uint32_t c = 0; c < 4; ++c)
+                maximum = std::max(maximum, readRawPixel(source, x + (c & 1), y + (c >> 1)));
+    return maximum;
+}
+
 RawBlockUniformity rawBlockUniformity(const RawPixelSource& source, const RawContentStatsInput& input) {
     RawBlockUniformity out;
     if (!source.base || source.rowStrideBytes < minimumRowBytes(source.format, source.width)) return out;

@@ -95,14 +95,14 @@ class NativeCameraController {
     // The reported/requested ISO ratio is measured during startup when lens session keys change the sensor mode (rawr AE
     // needs it), never during video. File keeping measured calibrations across launches (once per camera).
     void setSensitivityCalibrationStore(const std::string& path);
+    void setCaptureControlStore(const std::string& path);
     // File keeping, across launches, the lenses the start ladder proved need RAW-only (no companion).
     void setStartLadderStore(const std::string& path);
     void setExposureCompensationSteps(int32_t steps);
-    // rawr auto exposure (opt-in, color/RawrAutoExposure.h). When enabled
-    // and eligible (A/S/I mode, manual sensor control, stills, no spot AE,
-    // known ISO coordinate) the repeating request runs AE OFF with the pair
-    // the frame lane solves; S and I are then available on any camera with
-    // manual sensor control. Lock-free for the frame lane: rawrAeContext and
+    // The frame lane solves A/S/I for Rawr AE, and S alone for Device AE
+    // without HAL shutter priority. With manual controls and a known ISO
+    // coordinate, the repeating request runs AE OFF with that pair unless
+    // flash AE takes over. Lock-free for the frame lane: rawrAeContext and
     // setRawrAeRequest never wait on camera calls; the camera lane applies
     // requests on its tick.
     using RawrAeConfig = camera::RawrAeConfig;
@@ -120,6 +120,8 @@ class NativeCameraController {
         // handheld shutterMaxNs (Auto/I only) must not shorten.
         int64_t sensorShutterMaxNs = 0;
         int64_t flickerPeriodNs = 0;
+        // Auto anti-flicker: the period applies when the frame lane finds flicker.
+        bool flickerDetect = false;
         float userEv = 0.0f;
         // CaptureResult ISO / request ISO; 0 when unknown (taken as 1 without
         // sensor-mode keys; with them rawr AE waits for the probe).
@@ -147,17 +149,23 @@ class NativeCameraController {
     bool setWhiteBalanceMode(WhiteBalanceControlMode mode, int64_t requestId);
     void setWhiteBalanceTempTint(int32_t temperatureK, int32_t tint, int32_t editedAxes, int64_t requestId);
     // WB sampler: change the rendered gains by ratioR/ratioB (green fixed), in Manual.
-    bool pickWhiteBalance(float ratioR, float ratioB);
+    uint64_t whiteBalanceRevision() const;
+    bool pickWhiteBalance(float ratioR, float ratioB, uint64_t revision);
     // Locked entry preserves the displayed coordinates while capturing the
     // live HAL gains baseline. Uses absolute gains when no HAL seed exists.
     void setWhiteBalanceLocked(int32_t temperatureK, int32_t tint, int64_t requestId);
     void setOisEnabled(bool enabled);
     // NDK antibanding values OFF=0, 50HZ=1, 60HZ=2, AUTO=3. Out-of-range clamps to AUTO.
+    // A Camera2 AE antibanding mode, or this: Auto on 50 Hz mains, where rawr AE
+    // looks for the flicker itself (its AE OFF frames get no Camera2 detection).
+    static constexpr uint8_t kAntibandingDetect50Hz = 4;
     void setAntibandingMode(uint8_t mode);
     void setAutoMinFps(int fps);
     // Hides the HAL's shutter/ISO priority modes so S/I locks fall back to Manual.
     void setAePriorityDisabled(bool disabled);
     void setFaceDetectionEnabled(bool enabled);
+    // vivo X200 Ultra: use the 14-bit DCG readout whenever the patched camera driver is running (VivoDcg14.h).
+    void setDcg14Enabled(bool enabled);
     void setVideoMode(bool video, int fps);
     void setShutterAngleDegrees(double degrees);
     bool setRecordingFps(int fps);
@@ -168,6 +176,8 @@ class NativeCameraController {
     // start as proven and drops an automatic companion from the repeating request; a buffer that
     // arrives without usable results does neither.
     void framePaired(uint64_t generation);
+    // Highest sampled code of a frame of a 14-bit session (VivoDcg14.h); lock-free for the frame lane.
+    void observeRawMaximum(uint64_t generation, uint16_t maximum);
     void observePreviewBlackFloor(const metadata::FrameMetadataSnapshot& frame,
                                    const std::optional<std::array<float, 4>>& floor);
     // Camera2-native spot metering used only when ordinary Camera2 Auto AE owns

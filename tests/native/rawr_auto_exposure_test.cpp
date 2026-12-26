@@ -169,6 +169,28 @@ int main() {
         r.exposure = 2e6 * 100;  // bright: below one period, unsnapped
         assert(solve(r).shutterNs == 2'000'000);
     }
+    // Solver: a video shutter stops just short of the frame (readout margin). Frames that
+    // are whole mains periods still use it; 50 Hz at 60 fps stays at one period.
+    {
+        struct Case { std::int64_t frame, period, longest; };
+        for (const auto& c : {Case{16'666'666, 8'333'333, 16'466'666}, Case{33'333'333, 8'333'333, 33'133'333},
+                              Case{41'666'666, 8'333'333, 41'466'666}, Case{40'000'000, 10'000'000, 39'800'000},
+                              Case{16'666'666, 10'000'000, 10'000'000}, Case{33'333'333, 10'000'000, 30'000'000},
+                              Case{16'666'666, 0, 16'466'666}}) {
+            SolveRequest r;
+            r.limits = Limits{50, 12800, 12800, 36'260, c.frame - 200'000, c.frame / 2, 2.0f};
+            r.flickerPeriodNs = c.period;
+            r.exposure = double(c.frame) * 12800.0 * 4.0;  // dark
+            auto s = solve(r);
+            assert(s.shutterNs == c.longest && s.iso == 12800);
+            r.mode = Mode::IsoPriority;
+            r.lockedIso = 12800;
+            assert(solve(r).shutterNs == c.longest);
+            r.mode = Mode::Auto;
+            r.exposure = 1e6 * 50;  // bright: still shortens
+            assert(solve(r).shutterNs == 1'000'000);
+        }
+    }
     // Solver: S holds the shutter, I holds the ISO.
     {
         SolveRequest r;
@@ -394,6 +416,88 @@ int main() {
             prev = d;
         }
     }
+    // Auto anti-flicker with no flicker found: whole periods only where they are close by.
+    {
+        struct Case { std::int64_t frame; double shutterMs; std::int64_t near; };
+        for (const auto& c : {Case{16'666'666, 16.7, 16'466'666}, Case{33'333'333, 33.4, 30'000'000},
+                              Case{41'666'666, 41.7, 40'000'000}, Case{33'333'333, 21.0, 20'000'000},
+                              Case{33'333'333, 27.0, 27'000'000}, Case{33'333'333, 5.0, 5'000'000}}) {
+            SolveRequest r;
+            r.limits = Limits{50, 12800, 12800, 36'260, c.frame - 200'000, c.frame / 2, 2.0f};
+            r.flickerPeriodNs = 10'000'000;
+            r.flickerSnap = FlickerSnap::Near;
+            r.mode = Mode::IsoPriority;
+            r.lockedIso = 3200;
+            r.exposure = c.shutterMs * 1e6 * 3200.0;
+            assert(solve(r).shutterNs == c.near);
+        }
+    }
+    // A probe leaves about a tenth of the lamp's ripple and stays within the limits.
+    {
+        for (const std::int64_t whole : {10'000'000, 20'000'000, 30'000'000, 40'000'000, 60'000'000}) {
+            const auto t = flickerProbeShutter(whole, 10'000'000, 36'260);
+            const double x = 3.14159265358979323846 * double(t) / 1e7;
+            assert(t < whole && t > whole - 5'000'001);
+            assert(std::abs(std::sin(x) / x) > 0.05 && std::abs(std::sin(x) / x) < 0.12);
+        }
+        assert(flickerProbeShutter(4'000'000, 10'000'000, 36'260) == 4'000'000);
+        assert(flickerProbeShutter(10'000'000, 0, 36'260) == 10'000'000);
+    }
+    // I: the ISO cannot make up for a probe's shorter shutter, the viewfinder still does not show it
+    // (at one period and at two, clear of the step between them).
+    for (const double darkerEv : {4.6, 5.4}) {
+        Sim sim;
+        const Scene scene{kDayKey - darkerEv, kDayKey - darkerEv + 1.5};
+        sim.settings.night = NightLook::Off;
+        sim.settings.mode = Mode::IsoPriority;
+        sim.settings.lockedIso = 800;
+        sim.settings.flickerPeriodNs = 10'000'000;
+        sim.run(scene, 5.0);
+        const auto whole = sim.sensor.shutterNs;
+        const double shown = sim.preview.back();
+        assert(whole >= 10'000'000);
+        sim.settings.flickerSnap = FlickerSnap::Probe;
+        sim.run(scene, 1.5);
+        assert(sim.sensor.shutterNs < whole && sim.sensor.iso == 800);
+        assert(near(sim.preview.back(), shown, 0.01));
+    }
+    // New settings take effect in steady light, where the exposure itself does not change: anti-flicker
+    // on, off and while probing, another frame rate, another ISO limit, the shutter/ISO balance.
+    for (const double darkerEv : {3.0, 5.0, 7.0})
+        for (const double fps : {30.0, 60.0}) {
+            const auto limits = [](double rate) {
+                const auto frame = std::int64_t(1e9 / rate);
+                return Limits{50, 12800, 12800, 36'260, frame - 200'000, frame / 2, 2.0f};
+            };
+            Sim sim;
+            const Scene scene{kDayKey - darkerEv, kDayKey - darkerEv + 1.5};
+            sim.settings.night = NightLook::Off;
+            sim.settings.limits = limits(fps);
+            sim.run(scene, 5.0);
+            const auto settle = [&](auto change) {
+                change(sim.settings);
+                const auto from = sim.preview.size();
+                sim.run(scene, 1.0);
+                // What it would have been, had it started with these settings.
+                Sim fresh;
+                fresh.settings = sim.settings;
+                fresh.run(scene, 6.0);
+                assert(near(double(sim.sensor.shutterNs), double(fresh.sensor.shutterNs), 0.03 * double(fresh.sensor.shutterNs)));
+                assert(maxAbsDelta(sim.preview, from, sim.preview.size()) < 0.03);
+            };
+            settle([](Settings& s) { s.flickerPeriodNs = 10'000'000; });
+            assert(sim.sensor.shutterNs < 10'000'000 || sim.sensor.shutterNs % 10'000'000 == 0);
+            const auto whole = sim.sensor.shutterNs;
+            settle([](Settings& s) { s.flickerSnap = FlickerSnap::Probe; });
+            assert(whole < 10'000'000 || (sim.sensor.shutterNs < whole && sim.sensor.shutterNs % 10'000'000 != 0));
+            settle([](Settings& s) { s.flickerSnap = FlickerSnap::Whole; });
+            assert(near(double(sim.sensor.shutterNs), double(whole), 0.03 * double(whole)));
+            settle([](Settings& s) { s.flickerSnap = FlickerSnap::Near; });
+            settle([](Settings& s) { s.flickerPeriodNs = 0; });
+            settle([](Settings& s) { s.flickerPeriodNs = 10'000'000, s.flickerSnap = FlickerSnap::Whole; });
+            settle([&](Settings& s) { s.limits = limits(90.0 - fps); });
+            settle([](Settings& s) { s.balanceEv = 1.0f; });
+        }
     // Flicker snapping in the loop still gives a smooth viewfinder.
     {
         Sim sim;
@@ -416,6 +520,21 @@ int main() {
         sim.run({kDayKey - 3.0, kDayKey}, 3.0);
         for (std::size_t i = at + 4; i < sim.applied.size(); ++i) assert(sim.applied[i].shutterNs == 8'000'000);
         assert(near(sim.preview.back(), before, 0.06));
+    }
+    // Changing speed or angle in steady light trades shutter for ISO at the
+    // same total exposure. The deadband must not keep the previous shutter.
+    for (const auto shutter : {7'812'500, 16'666'666}) {
+        Sim sim;
+        const Scene scene{kDayKey - 3.0, kDayKey};
+        sim.settings.mode = Mode::ShutterPriority;
+        sim.settings.lockedShutterNs = shutter;
+        sim.run(scene, 2.0);
+        const int before = sim.sensor.iso;
+        assert(sim.sensor.shutterNs == shutter);
+        sim.settings.lockedShutterNs = shutter / 2;
+        sim.run(scene, 1.0);
+        assert(sim.sensor.shutterNs == shutter / 2);
+        assert(near(sim.sensor.iso, 2 * before, 2));
     }
     // I in the loop: the ISO never moves.
     {

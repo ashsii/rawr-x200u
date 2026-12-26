@@ -17,12 +17,16 @@ layout(std430, binding = 1) buffer Out {
     uint focusBins[256];
     uint wbSampleSum[3];
     uint wbSampleCount;
+    float rowLogEv[64];
 }
 outb;
 const uint PARTITIONS = 16u;
 const uint BIN_COUNT = 256u;
 const uint COUNTERS = 12u;
-const uint STRIDE = 3u * BIN_COUNT + COUNTERS;
+const uint ROW_GROUPS = 4u;  // per partition: log sums, then sample counts
+const uint STRIDE = 3u * BIN_COUNT + COUNTERS + 2u * ROW_GROUPS;
+const float FRAME_LOG_MIN = -24.0;
+const float FRAME_LOG_SCALE = 16.0;
 
 void main() {
     uint i = gl_LocalInvocationIndex;
@@ -48,5 +52,11 @@ void main() {
         if (i == 7u) outb.reserved2 = 0u;
         if (i >= 8u && i <= 10u) outb.wbSampleSum[i - 8u] = c;
         if (i == 11u) outb.wbSampleCount = c;
+    }
+    if (i < PARTITIONS * ROW_GROUPS) {
+        uint at = (i / ROW_GROUPS) * STRIDE + 3u * BIN_COUNT + COUNTERS + i % ROW_GROUPS;
+        uint count = partial.data[at + ROW_GROUPS];
+        outb.rowLogEv[i] =
+            count > 0u ? float(partial.data[at]) / float(count) / FRAME_LOG_SCALE + FRAME_LOG_MIN : FRAME_LOG_MIN;
     }
 }

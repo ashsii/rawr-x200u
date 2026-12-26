@@ -1,9 +1,47 @@
 # Agent Guidelines
 
+## Upstream first
+
+- Always use the original Rawr branch, `adityawarmanfw/rawr` (`upstream/main`),
+  as the baseline for app behaviour. Keep X200 Ultra changes as additions on
+  top of that baseline. `origin/main` is the fork's branch, not the original.
+- During syncs, preserve independent fork features. Where implementations
+  overlap, prefer upstream and adapt only the parts still needed for the X200
+  Ultra. Retire workarounds that upstream has superseded.
+- After each sync, update **Upstream baseline** in the root `README.md` with
+  a link to the exact upstream commit integrated, not just the latest fetched
+  commit. Document any remaining differences in **Changes in this fork**.
+
 ## General
 
+- Update the project root `README.md` to reflect changes made in this work.
+- Do not build any APK until the user explicitly instructs you to do so.
 - Use `uv` whenever Python or its libraries are needed.
 - Keep temporary work in `./tmp`, not in the root or system `/tmp`.
+- For each app change, increment the fork revision (the fourth numeric component of
+  `versionName` in `app/build.gradle.kts`), preserving the first three components.
+  If the current version has only three components, add `.1` for the first fork
+  change; for example, `0.5.2` becomes `0.5.2.1`, then `0.5.2.2`.
+
+## Building APKs
+
+- Build only the APK variant the user explicitly requests. From the repo root on Linux or macOS, use JDK 17, the pinned Android SDK tools, and `uv` on `PATH` (see [build and signing](docs/build.md)).
+- For each new fork release, increment `forkRevision` in `app/build.gradle.kts` once. Do not bump it for rebuilds of the same version.
+- **Debug:** Run `./gradlew :app:assembleDebug`. Output: `app/build/outputs/apk/debug/app-debug.apk` (`com.ashsii.rawr.debug`).
+- **Release:** Run `./gradlew :app:assembleRelease`. Deliver `app/build/outputs/apk/release/app-release.apk` if release signing is configured. Otherwise, Gradle's `app-release-unsigned.apk` is an intermediate: sign a separate copy as `app-release-local.apk` with the existing local development key and deliver that installable copy unless the user explicitly requests an unsigned APK. Local signing does not change the release build type or let it update an install signed with a different key.
+- **This Windows workspace:** Build in the `Rawr-Ethereal` WSL distro as `rawrbuild`, not with native Windows Gradle. The parent workspace's `rawr-build.cmd` builds **debug only**. For **release**, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\rawr-release.ps1` from the parent workspace. It uses `rawr-wsl.sh release` to mirror the current checkout (including uncommitted changes), build, sign if needed, verify, and copy the APK back; a failed release artifact check produces a nonzero exit code even though the APK was copied.
+- Verify signed APKs with the SDK's `apksigner verify`. For release, also run `uv run --no-project tools/release/release_artifact_check.py <apk>`. Report the output path, signing status, and any check failures.
+
+To sign a local release in the WSL mirror, use the existing Android debug keystore
+as `rawrbuild` (the password below is the standard development-keystore default):
+
+```sh
+apk_dir=app/build/outputs/apk/release
+RAWR_LOCAL_APK_PASS=android "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+  --ks /opt/rawr/home/.android/debug.keystore --ks-key-alias androiddebugkey \
+  --ks-pass env:RAWR_LOCAL_APK_PASS --v4-signing-enabled false \
+  --out "$apk_dir/app-release-local.apk" "$apk_dir/app-release-unsigned.apk"
+```
 
 ## UI testing on device
 
@@ -20,7 +58,7 @@
 
 ### Branches
 
-- `origin/main` is the trunk. The remote squash-merges every PR, so `main` only
+- `origin/main` is the fork's PR trunk. The remote squash-merges every PR, so `main` only
   ever gains one flattened commit per change.
 - `dev` is a long-lived local archive branch. It must contain the complete
   development history — every granular commit, kept forever. It is never the

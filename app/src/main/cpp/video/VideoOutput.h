@@ -4,10 +4,12 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "imaging/FrameLimits.h"
+#include "video/YuvEncoderInput.h"
 namespace rawrcam::vulkan {
 class VulkanContext;
 }
@@ -18,25 +20,30 @@ class VideoOutput final {
     ~VideoOutput();
     VideoOutput(const VideoOutput&) = delete;
     VideoOutput& operator=(const VideoOutput&) = delete;
-    bool start(JNIEnv* env, jobject surface, uint32_t width, uint32_t height, uint32_t bitDepth);
+    bool start(JNIEnv* env, jobject surface, uint32_t width, uint32_t height, uint32_t bitDepth, bool highFps);
     void stop() noexcept;
-    bool ready() const noexcept { return swapchain_ != VK_NULL_HANDLE; }
+    bool ready() const noexcept { return swapchain_ != VK_NULL_HANDLE || yuv_; }
+    bool directYuv() const noexcept { return bool(yuv_); }
+    bool inputFailed() const noexcept { return yuv_ && yuv_->failed(); }
     VkExtent2D extent() const noexcept { return extent_; }
     VkFormat format() const noexcept { return outputFormat_; }
-    VkFormat preferredFormat(uint32_t bitDepth) const;
+    VkFormat preferredFormat(uint32_t bitDepth, bool highFps) const;
     double swapchainMs() const noexcept { return swapchainMs_; }
     const std::string& offeredFormats() const noexcept { return offeredFormats_; }
     const char* outputFormatName() const noexcept {
         if (!ready()) return "none";
+        if (yuv_) return outputFormat_ == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ? "nv12" : "p010";
         if (outputFormat_ == VK_FORMAT_R8G8B8A8_UNORM) return "rgba8";
         return outputFormat_ == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? "rgb10a2" : "rgba16f";
     }
     bool acquire(uint32_t frameSlot, uint32_t* imageIndex);
-    uint32_t encoderImageCount() const noexcept { return static_cast<uint32_t>(images_.size()); }
+    uint32_t encoderImageCount() const noexcept {
+        return yuv_ ? YuvEncoderInput::kSlots : static_cast<uint32_t>(images_.size());
+    }
     VkSemaphore available(uint32_t frameSlot) const { return available_[frameSlot]; }
     VkSemaphore rendered(uint32_t frameSlot) const { return rendered_[frameSlot]; }
-    // presentTimeNs (CLOCK_MONOTONIC) becomes the encoded frame's PTS when the
-    // driver supports display timing; 0 keeps the queue-time timestamp.
+    // Sensor capture time in CLOCK_MONOTONIC. ImageWriter stamps it directly;
+    // RGBA surfaces use it when the driver supports display timing.
     VkResult present(VkQueue queue, uint32_t frameSlot, uint32_t imageIndex, uint64_t presentTimeNs);
     // Whether present() stamps frames with the caller's time.
     bool stampsPresentTime() const noexcept;
@@ -45,6 +52,7 @@ class VideoOutput final {
 
    private:
     friend class VideoRecorder;
+    std::unique_ptr<YuvEncoderInput> yuv_;
     static constexpr uint32_t kPreferredEncoderImages = 5;
     static constexpr uint64_t kEncoderAcquireWaitNs = 3'000'000;
     rawrcam::vulkan::VulkanContext& context_;

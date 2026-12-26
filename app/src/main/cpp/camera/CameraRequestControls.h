@@ -38,6 +38,7 @@ struct CameraSessionCadenceApplyResult {
 void applyPreviewRequestDefaults(CameraRequest* request, const metadata::CameraContextMetadata& context,
                                  bool minimal = false);
 CameraSessionCadenceApplyResult applyCameraSessionCadence(CameraRequest* request, const CameraControlState& state);
+std::unique_ptr<CameraRequest> makeVideoRecordRequest(const CameraRequest& preview);
 CameraControlApplyResult applyCameraControlState(CameraRequest* request, const CameraControlState& state,
                                                  const CameraMeteringRequest& metering);
 

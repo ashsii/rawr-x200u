@@ -70,8 +70,11 @@ class VideoSession final {
     void releaseProcessing() noexcept;
     const VideoProcessingConfig& desiredProcessingConfig() const noexcept { return desiredConfig_; }
 
-    // The encoder receives dithered RGBA8 (8-bit) or A2B10G10R10 (10-bit)
-    // when the Surface offers them as storage images, otherwise RGBA16F.
+    // 60 fps prefers direct NV12 or P010. Other rates and incompatible
+    // encoder layouts retain the RGBA Surface path.
+    void setHighFps(bool high) { highFps_ = high; }
+    bool directYuv() const noexcept { return output_.directYuv(); }
+    bool inputFailed() const noexcept { return output_.inputFailed(); }
     bool start(JNIEnv* env, jobject surface, uint32_t width, uint32_t height, uint32_t rawWidth, uint32_t rawHeight,
                uint32_t bitDepth, const rawrcam::tonemap_integration::RenderTransformLut* renderLut);
     void updateRenderLut(const rawrcam::tonemap_integration::RenderTransformLut* renderLut);
@@ -85,6 +88,7 @@ class VideoSession final {
     void stop() noexcept;
     bool ready() const noexcept { return output_.ready(); }
     VkExtent2D extent() const noexcept { return output_.extent(); }
+    VkExtent2D monitorExtent() const noexcept { return resources_.monitorExtent(); }
     // VkFormat ids the encoder Surface offered at start(), for diagnostics.
     const std::string& offeredFormats() const noexcept { return output_.offeredFormats(); }
     const std::string& startTimingJson() const noexcept { return startTimingJson_; }
@@ -138,6 +142,7 @@ class VideoSession final {
     std::optional<rawrcam::geometry::LensDistortionModel> lensDistortion_;
     uint32_t lensMirror_ = 0;
     VideoKeptArea kept_{};
+    bool highFps_ = false;
     uint32_t aspectNum_ = 0, aspectDen_ = 0;
     color::DcpProfilePtr dcpProfile_;
     float dcpWeight1_ = 1.0f;

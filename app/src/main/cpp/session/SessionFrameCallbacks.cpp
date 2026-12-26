@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 #include "capture/multiframe/MergeExposure.h"
@@ -23,6 +24,9 @@ void SessionFrameCallbacks::postDiagnostic(const std::string& line) { engine_->a
 void SessionFrameCallbacks::observePreviewBlackFloor(const metadata::FrameMetadataSnapshot& frame,
                                                        const std::optional<std::array<float, 4>>& floor) {
     if (auto* controller = engine_->cameraControls_.controller()) controller->observePreviewBlackFloor(frame, floor);
+}
+void SessionFrameCallbacks::observeRawMaximum(uint64_t generation, uint16_t maximum) {
+    if (auto* controller = engine_->cameraControls_.controller()) controller->observeRawMaximum(generation, maximum);
 }
 void SessionFrameCallbacks::postAudit(const std::string& line) { engine_->recordPipelineAuditLine(line); }
 void SessionFrameCallbacks::notifySwapchainOutOfDate() {
@@ -82,7 +86,7 @@ bool SessionFrameCallbacks::rawrAeEngaged() const {
 
 void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsData* stats, float clipLuma,
                                          const rawrcam::metadata::FrameMetadataSnapshot& metadata,
-                                         std::uint64_t timestampNs) {
+                                         std::uint64_t timestampNs, bool recording) {
     namespace ae = rawrcam::color::rawr_ae;
     auto* controller = engine_->cameraControls_.controller();
     if (!controller) return;
@@ -92,6 +96,7 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
     const std::uint64_t generation = metadata.cameraContext ? metadata.cameraContext->cameraContextGeneration : 0;
     if (!context.engaged || generation != rawrAeCameraGeneration_) {
         if (rawrAe_.primed()) rawrAe_.reset();
+        flicker_.restart();
         rawrAeCameraGeneration_ = generation;
         if (!context.engaged) return;
     }
@@ -108,13 +113,37 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
     settings.lockedShutterNs = context.lockedShutterNs;
     settings.lockedIso = context.lockedIso;
     settings.flickerPeriodNs = context.flickerPeriodNs;
+    if (!context.flickerDetect) {
+        flicker_.reset();
+    } else if (settings.mode == ae::Mode::ShutterPriority) {
+        flicker_.restart();  // the user's shutter, whatever the lights do
+    } else {
+        static_assert(image_scopes::kSceneRowGroups == ae::FlickerDetector::kRows);
+        const auto guard = flicker_.update(
+            {stats->rowLogEv, stats->frameSamples, timestampNs, exposure->shutterNs, exposure->logExposure()}, recording);
+        settings.flickerSnap = !guard.active   ? ae::FlickerSnap::Near
+                               : guard.probing ? ae::FlickerSnap::Probe
+                                               : ae::FlickerSnap::Whole;
+        if (guard.changed) {
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          "CAMERA_FLICKER active=%s depth=%.3f noise=%.3f bands=%.3f shutterMs=%.2f recording=%s",
+                          guard.active ? "true" : "false", guard.measured.depth, guard.measured.noise,
+                          guard.measured.bands, exposure->shutterNs * 1e-6, recording ? "true" : "false");
+            __android_log_print(ANDROID_LOG_INFO, "RawrFlicker", "%s", line);
+            engine_->recordDiagnosticLine(line);
+        }
+    }
     // S: the user's shutter, up to what the sensor can do (not the handheld cap).
     const int64_t shutterMax =
         settings.mode == ae::Mode::ShutterPriority ? std::max(context.shutterMaxNs, context.sensorShutterMaxNs)
                                                    : context.shutterMaxNs;
+    // Device AE's S fallback uses the visible Boost limit, not Rawr AE's Digital Gain setting.
+    const float gainLimitEv = context.config.enabled ? context.config.maxDigitalGainEv
+                                                     : std::log2(engine_->maxAePostGain());
     settings.limits = ae::Limits{context.isoMin,       context.isoMax, context.isoAnalogMax,
                                  context.shutterMinNs, shutterMax,     std::min(context.shutterStartNs, shutterMax),
-                                 context.config.maxDigitalGainEv};
+                                 gainLimitEv};
     ae::FrameObservation f{stats->weightedBins, std::log2(clipLuma), exposure->logExposure(), exposure->shutterNs,
                            exposure->iso, metadata.aperture.value_or(0.0f), timestampNs};
     static_assert(image_scopes::kSceneChannelClip == ae::kChannelClip);
@@ -242,6 +271,7 @@ std::array<float, 4> SessionFrameCallbacks::sceneWbSample() {
 
 void SessionFrameCallbacks::updateWbPick(const image_scopes::SceneExposureStatsData* stats) {
     float ratioR = 0.0f, ratioB = 0.0f;
+    uint64_t revision;
     {
         std::lock_guard<std::mutex> lock(engine_->wbPickMutex_);
         if (!engine_->wbPickPending_) return;
@@ -268,11 +298,12 @@ void SessionFrameCallbacks::updateWbPick(const image_scopes::SceneExposureStatsD
         }
         ratioR = float(g / r);
         ratioB = float(g / b);
+        revision = engine_->wbPickRevision_;
         engine_->wbPickPending_ = false;
         wbPickLog(engine_, "WB_PICK samples=" + std::to_string(stats->wbSampleCount) + " meanRGB/G=" +
                       std::to_string(r / g) + "," + std::to_string(b / g));
     }
-    if (auto* controller = engine_->cameraControls_.controller()) controller->pickWhiteBalance(ratioR, ratioB);
+    if (auto* controller = engine_->cameraControls_.controller()) controller->pickWhiteBalance(ratioR, ratioB, revision);
 }
 
 bool SessionFrameCallbacks::sceneKeyMeteringEnabled() {
@@ -293,7 +324,7 @@ std::optional<rawrcam::pipeline::FrameDiagnosticsPort::SceneKeyFeedback> Session
     const auto stats = engine_->monitoringCoordinator_.scopes().consumeSceneExposure(slotIndex);
     updateWbPick(stats ? &*stats : nullptr);
     updateRawrAe(stats ? &*stats : nullptr, engine_->monitoringCoordinator_.scopes().sceneClipLuma(slotIndex), metadata,
-                 timestampNs);
+                 timestampNs, recording);
     const auto mode = engine_->autoKeyMode();
     if (mode == rawrcam::color::AutoKeyMode::Off || !sceneKeyMeteringEnabled()) {
         autoKeySmoother_.reset();

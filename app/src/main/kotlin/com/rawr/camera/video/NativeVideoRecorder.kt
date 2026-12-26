@@ -12,6 +12,7 @@ import android.os.SystemClock
 import android.view.Surface
 import com.rawr.camera.BuildConfig
 import com.rawr.camera.integration.RawPreviewCoordinator
+import com.rawr.camera.settings.model.VIDEO_FPS_CHOICES
 import com.rawr.camera.storage.CaptureFileNames
 import com.rawr.camera.storage.CaptureTime
 import com.rawr.camera.storage.VideoOutputStore
@@ -156,10 +157,11 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
         check(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             "Microphone permission required"
         }
-        require(request.fps == 24 || request.fps == 30)
+        require(request.fps in VIDEO_FPS_CHOICES)
         require(request.bitrate in VideoEncoderLimits.MIN_BITRATE_MBPS * 1_000_000..
             VideoEncoderLimits.MAX_BITRATE_MBPS * 1_000_000)
-        require(request.intraFrames in 1..60)
+        // The two-second interval needs 120 frames at 60 fps.
+        require(request.intraFrames in 1..maxOf(60, 2 * request.fps))
         require(request.bitrateMode in -1..2)
         require(request.maxBFrames in -1..4)
         require(request.audioChannels == 1 || request.audioChannels == 2)
@@ -179,7 +181,16 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
         uri = null
         journal = null
         try {
-            check(preview.beginVideoFps(request.fps)) { "RAW camera could not lock ${request.fps} fps" }
+            check(preview.beginVideoFps(request.fps)) {
+                if (request.fps > 30) {
+                    val camera = JSONObject(preview.cameraControlSnapshot())
+                    // CameraResultState measures this from sensor timestamps, not display refresh.
+                    val measured = camera.optDouble("measuredViewfinderFps")
+                    val stream = "${camera.optInt("rawWidth")}×${camera.optInt("rawHeight")}"
+                    val rate = if (measured > 0) " (about ${Math.round(measured)} fps measured)" else ""
+                    "${request.fps} fps not confirmed on ${camera.optString("lensId")} $stream RAW$rate"
+                } else "RAW camera could not lock ${request.fps} fps"
+            }
             uri = outputStore.create(request.saveLocationId, displayName, captureTime.wallClockUnixMillis,
                 if (request.audioPcmBits > 0) "video/quicktime" else "video/mp4")
             val recoveryRoot = File(context.noBackupFilesDir, "video_jobs")
@@ -250,6 +261,8 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
             val key = keys.next()
             gpu.put(key, native.get(key))
         }
+        // A failed ImageWriter must not leave an audio-only recording running.
+        if (gpu.optBoolean("encoderInputFailed")) gpu.put("failure", "Encoder input failed")
         // "dropped" counts camera frames lost on the way to the encoder. A slow
         // sensor cadence is a target shortfall instead; encodedFrameGaps stays
         // in the journal as the file-side cross-check.

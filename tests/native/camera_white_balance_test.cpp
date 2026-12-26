@@ -2,10 +2,12 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 
 #include "camera/CameraControlSerialization.h"
 #include "camera/CameraWhiteBalanceControls.h"
+#include "camera/CaptureControlMemory.h"
 #include "camera/WhiteBalanceMath.h"
 #include "color/WbDisplayEstimate.h"
 
@@ -138,6 +140,66 @@ void calibratedEstimate() {
     assert(!state.hasAutoWbEstimate && !state.autoWbEstimateCalibrated);
 }
 
+void savedWhiteBalanceByFacingAndMode() {
+    CaptureControlMemory memory;
+    auto state = autoState();
+    assert(requestWhiteBalanceTempTint(state, 4300, -10, WbBoth, 1));
+    memory.forCapture(false, false).whiteBalance.remember(state);
+    assert(requestWhiteBalanceMode(state, WhiteBalanceControlMode::Daylight, 2));
+    memory.forCapture(false, true).whiteBalance.remember(state);
+    assert(requestWhiteBalanceLocked(state, 6100, 15, 3));
+    memory.forCapture(true, true).whiteBalance.remember(state);
+
+    std::stringstream stored;
+    memory.write(stored);
+    CaptureControlMemory reopened;
+    assert(reopened.read(stored));
+    auto& rearPhoto = reopened.forCapture(false, false).whiteBalance;
+    const auto& rearVideo = reopened.forCapture(false, true).whiteBalance;
+    const auto& frontPhoto = reopened.forCapture(true, false).whiteBalance;
+    const auto& frontVideo = reopened.forCapture(true, true).whiteBalance;
+    for (const auto* lens : {"main", "tele"}) {
+        state.capabilities.lensId = lens;
+        state.hasManualWhiteBalanceEntryGains = true;
+        rearPhoto.restore(state);
+        assert(state.whiteBalanceMode == WhiteBalanceControlMode::ManualTempTint);
+        assert(state.requestedWhiteBalanceTemperatureK == 4300 && state.requestedWhiteBalanceTint == -10);
+        assert(!state.hasManualWhiteBalanceEntryGains);
+    }
+    state.capabilities.manualGainsSupported = false;
+    rearPhoto.restore(state);
+    assert(state.whiteBalanceMode == WhiteBalanceControlMode::Auto);
+    state.capabilities.manualGainsSupported = true;
+    rearPhoto.restore(state);
+    assert(state.whiteBalanceMode == WhiteBalanceControlMode::ManualTempTint);
+
+    rearVideo.restore(state);
+    assert(state.whiteBalanceMode == WhiteBalanceControlMode::Daylight);
+    state.capabilities.supportedAwbModes.clear();
+    rearVideo.restore(state);
+    assert(state.whiteBalanceMode == WhiteBalanceControlMode::Auto);
+    assert(rearVideo.mode == WhiteBalanceControlMode::Daylight);
+    frontPhoto.restore(state);
+    assert(state.whiteBalanceMode == WhiteBalanceControlMode::Auto);
+    frontVideo.restore(state);
+    assert(state.whiteBalanceMode == WhiteBalanceControlMode::ManualTempTint);
+    assert(state.requestedWhiteBalanceTemperatureK == 6100 && state.requestedWhiteBalanceTint == 15);
+
+    std::istringstream invalid("capture-controls-v2\n"
+                               "0 0 0 0 0 1 5200 0\n"
+                               "0 0 0 0 0 9 99999 0\n");
+    assert(!reopened.read(invalid));
+    assert(rearPhoto.mode == WhiteBalanceControlMode::ManualTempTint);
+    assert(requestWhiteBalanceMode(state, WhiteBalanceControlMode::Auto, 4));
+    rearPhoto.remember(state);
+    std::stringstream reset;
+    reopened.write(reset);
+    assert(memory.read(reset));
+    assert(memory.forCapture(false, false).whiteBalance.mode == WhiteBalanceControlMode::Auto);
+    assert(memory.forCapture(false, true).whiteBalance.mode == WhiteBalanceControlMode::Daylight);
+    assert(memory.forCapture(true, true).whiteBalance.temperatureK == 6100);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--snapshot") {
         auto state = autoState();
@@ -153,5 +215,6 @@ int main(int argc, char** argv) {
     entryPolicy();
     missingAndRejected();
     calibratedEstimate();
+    savedWhiteBalanceByFacingAndMode();
     std::cout << "CAMERA_WHITE_BALANCE_PASS\n";
 }

@@ -10,6 +10,15 @@ package com.rawr.camera.settings.ui
 object SettingsTestTags {
     const val SCREEN_HOME = "settings_home"
     const val TOPBAR_BACK = "settings_topbar_back"
+    const val CAMERA_SHORTCUT_DIALOG = "camera_shortcut_dialog"
+    const val CAMERA_SHORTCUT_ACCESSIBILITY = "camera_shortcut_accessibility"
+    const val CAMERA_SHORTCUT_CANCEL = "camera_shortcut_cancel"
+    const val SHUTTER_KEY_DIALOG = "shutter_key_dialog"
+    const val SHUTTER_KEY_DETECTED = "shutter_key_detected"
+    const val SHUTTER_KEY_STATUS = "shutter_key_status"
+    const val SHUTTER_KEY_SAVE = "shutter_key_save"
+    const val SHUTTER_KEY_RESET = "shutter_key_reset"
+    const val SHUTTER_KEY_CANCEL = "shutter_key_cancel"
 
     fun homeEntry(section: String): String = "settings_home_$section"
 

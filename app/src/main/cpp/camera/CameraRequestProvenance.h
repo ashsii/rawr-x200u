@@ -37,24 +37,19 @@ struct CameraRequestProvenance {
         }
         // rawr AE owns both axes like M (AE OFF): its frames calibrate the
         // sensitivity coordinate too.
-        const bool rawrAe = state.exposureMode != ExposureControlMode::Manual && state.rawrAeActive &&
-                            state.rawrAeExposureTimeNs > 0 && state.rawrAeSensitivity > 0;
-        if (rawrAe) {
+        if (camera2_priority::usesRawrPair(state)) {
             result.exposureMode = ExposureControlMode::Manual;
             result.requestedExposureTimeNs = state.rawrAeExposureTimeNs;
             result.requestedSensitivity = state.rawrAeSensitivity;
             return result;
         }
-        const bool priority = state.exposureMode == ExposureControlMode::ShutterPriority ||
-                              state.exposureMode == ExposureControlMode::IsoPriority;
+        result.expectedAePriority = camera2_priority::forRequest(state);
+        const bool priority = result.expectedAePriority != camera2_priority::kOff;
+        if (!priority && state.exposureMode != ExposureControlMode::Manual)
+            result.exposureMode = ExposureControlMode::Auto;
         if (const auto fps = cameraTargetFpsRange(state, priority)) {
             result.targetFpsMin = (*fps)[0];
             result.targetFpsMax = (*fps)[1];
-        }
-        if (state.exposureMode == ExposureControlMode::ShutterPriority) {
-            result.expectedAePriority = camera2_priority::kSensorExposureTimePriority;
-        } else if (state.exposureMode == ExposureControlMode::IsoPriority) {
-            result.expectedAePriority = camera2_priority::kSensorSensitivityPriority;
         }
         return result;
     }

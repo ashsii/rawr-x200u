@@ -41,6 +41,34 @@ class SettingsBackupStoreTest {
     private val defaults = SettingsCatalog.initialState().values
     private val builtIn = listOf(LensProfile(name = "W", cameraId = "0"))
     private val store = SettingsBackupStore(app, defaults) { builtIn }
+
+    @Test fun oldSharedRateSeedsBothGroupsAndSubsequentSavesKeepThemSeparate() {
+        val repository = SettingsPreferencesRepository(app, defaults)
+        val legacy = repository.encodeForBackup(defaults.copy(videoFps = 60)).toMutablePreferences()
+        legacy.remove(androidx.datastore.preferences.core.intPreferencesKey("video_front_fps"))
+        val migrated = assertNotNull(repository.decodeBackup(legacy))
+        assertEquals(60, migrated.videoFps)
+        assertEquals(60, migrated.videoFrontFps)
+        val separate = migrated.copy(videoFrontFps = 24)
+        val restored = assertNotNull(repository.decodeBackup(repository.encodeForBackup(separate)))
+        assertEquals(60, restored.videoFps)
+        assertEquals(24, restored.videoFrontFps)
+    }
+
+    @Test fun screenFlashRoundTripsSeparatelyFromRearLightsAndDefaultsToOff() {
+        val repository = SettingsPreferencesRepository(app, defaults)
+        for (photo in listOf(false, true)) for (video in listOf(false, true)) {
+            val values = defaults.copy(flashMode = FlashMode.On, videoTorch = true,
+                screenFlash = ScreenFlashSettings(photo, video))
+            val restored = assertNotNull(repository.decodeBackup(repository.encodeForBackup(values)))
+            assertEquals(values.screenFlash, restored.screenFlash)
+            assertTrue(restored.videoTorch)
+            assertEquals(FlashMode.On, restored.flashMode)
+        }
+        val legacy = assertNotNull(repository.decodeBackup(androidx.datastore.preferences.core.emptyPreferences()))
+        assertEquals(ScreenFlashSettings(), legacy.screenFlash)
+        assertFalse(legacy.videoTorch)
+    }
     private val schema = """"settings_schema_version":{"type":"int","value":38}"""
     private val cube = (listOf("LUT_3D_SIZE 2") + List(8) { "0 0 0" }).joinToString(10.toChar().toString())
 
@@ -286,6 +314,7 @@ class SettingsBackupStoreTest {
         selfTimer = SelfTimer.FiveSeconds,
         photoCaptureSharpeningEnabled = !defaults.photoCaptureSharpeningEnabled,
         videoFps = 24,
+        videoFrontFps = 60,
         filmSimEnabled = true,
         videoDefringeEnabled = !defaults.videoDefringeEnabled,
         agxLooks = listOf(AgxLook("look1", "Mine", AgxPreset.entries.first(), AgxPreset.entries.first().defaults)),
@@ -296,7 +325,7 @@ class SettingsBackupStoreTest {
         if (a.selfTimer != b.selfTimer) add(BackupSection.Capture)
         if (a.photoCaptureSharpeningEnabled != b.photoCaptureSharpeningEnabled || a.filmSimEnabled != b.filmSimEnabled ||
             a.videoDefringeEnabled != b.videoDefringeEnabled) add(BackupSection.Image)
-        if (a.videoFps != b.videoFps) add(BackupSection.Video)
+        if (a.videoFps != b.videoFps || a.videoFrontFps != b.videoFrontFps) add(BackupSection.Video)
         if (a.agxLooks != b.agxLooks) add(BackupSection.Looks)
     }
 
@@ -318,7 +347,7 @@ class SettingsBackupStoreTest {
         // What it does not hold stays as it is on this phone.
         val current = defaults.copy(selfTimer = SelfTimer.ThreeSeconds, filmSimEnabled = true, lensProfiles = builtIn)
         val result = store.prepare(contents, setOf(BackupSection.Video)).merge(current)
-        assertEquals(current.copy(videoFps = 24), result)
+        assertEquals(current.copy(videoFps = 24, videoFrontFps = 60), result)
     }
 
     private fun manifestOf(uri: Uri) = java.util.zip.ZipFile(File(uri.path!!)).use { zip ->
@@ -389,7 +418,7 @@ class SettingsBackupStoreTest {
             "video_auto_key_exposure", "auto_key_exposure", "photo_defringe_enabled", "film_sim_enabled")) {
             assertEquals(BackupSection.Image, BackupSection.classify(key), key)
         }
-        for (key in listOf("video_fps", "video_bitrate_mode", "video_audio_codec", "video_log_profile", "video_resolution_id")) {
+        for (key in listOf("video_fps", "video_front_fps", "video_bitrate_mode", "video_audio_codec", "video_log_profile", "video_resolution_id")) {
             assertEquals(BackupSection.Video, BackupSection.classify(key), key)
         }
     }

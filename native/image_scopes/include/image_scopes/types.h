@@ -68,6 +68,11 @@ inline constexpr float kSceneChannelClip = 0.95f;
 inline constexpr float kSceneFrameLogMinEv = -24.0f;
 inline constexpr float kSceneFrameLogScale = 16.0f;
 inline constexpr std::uint32_t kSceneFrameLogMax = 28u * 16u;
+// The same log2 luma averaged over groups of rows, top to bottom, for finding
+// lamp flicker. A sample counts no lower than kSceneRowFloorEv under the clip:
+// the noise of a black area would drown the group.
+inline constexpr std::uint32_t kSceneRowGroups = 64;
+inline constexpr float kSceneRowFloorEv = 9.0f;
 
 struct SceneExposureStatsData {
     std::uint32_t weightedBins[kSceneExposureBins]{};
@@ -87,8 +92,10 @@ struct SceneExposureStatsData {
     // sample rectangle, fixed point (x kSceneSampleScale), and its count.
     std::uint32_t wbSampleSum[3]{};
     std::uint32_t wbSampleCount = 0;
+    // Mean log2 luma of each row group (EV); kSceneFrameLogMinEv when empty.
+    float rowLogEv[kSceneRowGroups]{};
 };
-static_assert(sizeof(SceneExposureStatsData) == (3u * kSceneExposureBins + 12u) * 4u);
+static_assert(sizeof(SceneExposureStatsData) == (3u * kSceneExposureBins + 12u + kSceneRowGroups) * 4u);
 inline constexpr float kSceneSampleScale = 1024.0f;
 
 // Mean log2 luma of the whole frame.

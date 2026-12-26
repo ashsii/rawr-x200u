@@ -120,7 +120,7 @@ private:
     uint64_t encodedAudioPackets_ = 0;
     int64_t firstVideoPtsUs_ = -1;
     int64_t lastVideoPtsUs_ = -1;
-    int64_t lastSnappedVideoPtsUs_ = -1;
+    int64_t lastVideoSlot_ = -1;
     int64_t firstAudioPtsUs_ = -1;
     int64_t lastAudioPtsUs_ = -1;
     // Sensor capture to encoded output when frames carry sensor timestamps.

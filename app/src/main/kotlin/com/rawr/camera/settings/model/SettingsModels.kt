@@ -614,6 +614,8 @@ data class SettingsValues(
     val imageTone: ImageToneState,
     val selfTimer: SelfTimer = SelfTimer.Off,
     val flashMode: FlashMode = FlashMode.Off,
+    val videoTorch: Boolean = false,
+    val screenFlash: ScreenFlashSettings = ScreenFlashSettings(),
     val locationTagging: Boolean = false,
     val oisEnabledPreference: Boolean = true,
     /** User lens configuration in capture-screen order; null = this device's built-in lenses. */
@@ -784,7 +786,8 @@ data class SettingsValues(
     // keep the DataStore schema stable; validated through the helpers below.
     val captureModeId: String = "photo",
     val videoResolutionId: String = "1080p",
-    val videoFps: Int = 30,
+    val videoFps: Int = 30, // Rear group retains the original preference key.
+    val videoFrontFps: Int = 30,
     val videoEncoder: VideoEncoderConfig = VideoEncoderConfig()
 ) {
     val isVideo: Boolean get() = captureModeId == "video"
@@ -1103,8 +1106,15 @@ fun com.rawr.camera.video.VideoResolutionMode.persistedId(): String = when (this
     com.rawr.camera.video.VideoResolutionMode.HD1080 -> "1080p"
 }
 
-/** Recording frame rate clamp; only 24 and 30 are supported by the native recorder. */
-fun videoFpsOrDefault(fps: Int): Int = if (fps == 24 || fps == 30) fps else 30
+/** In capture-button order. The active camera must also accept the fixed rate. */
+val VIDEO_FPS_CHOICES = listOf(24, 30, 60)
+
+/** 48 was a choice before 0.5.2.17. Settings and backups that hold it continue at 60. */
+fun videoFpsOrDefault(fps: Int): Int = when (fps) {
+    in VIDEO_FPS_CHOICES -> fps
+    48 -> 60
+    else -> 30
+}
 
 /** Linear AE post-gain cap for an ID (gain.100=1x, gain.200=2x, gain.400=4x). Defaults to 4x. */
 fun maxPostGainForId(id: String): Float = when (id) {
@@ -1142,15 +1152,19 @@ fun mainsHzForRegion(region: String): Int? = when (region.uppercase()) {
     else -> 50
 }
 
+/** Native's own mode next to the NDK ones: rawr AE looks for 50 Hz mains flicker and guards against what it finds. */
+const val ANTIBANDING_DETECT_50_HZ = 4
+
 /**
  * The antibanding mode to send. rawr AE turns the camera's own auto exposure off, and with it the flicker detection
- * that Auto relies on, so with rawr AE on, Auto uses the region's mains frequency (the shutter then snaps to whole
- * flicker periods). A set 50 / 60 Hz or Off is always sent as chosen.
+ * that Auto relies on. With rawr AE on, Auto therefore looks for flicker itself where mains is 50 Hz. 60 Hz bands stand
+ * still at 24, 30 and 60 fps, so they cannot be told from the scene, but whole 60 Hz periods fit those frames: there
+ * Auto always keeps to them. A set 50 / 60 Hz or Off is always sent as chosen.
  */
 fun antibandingModeFor(value: AntiFlicker, rawrAeOn: Boolean, region: String): Int {
     if (value == AntiFlicker.Auto && rawrAeOn) {
         when (mainsHzForRegion(region)) {
-            50 -> return antibandingModeFor(AntiFlicker.Hz50)
+            50 -> return ANTIBANDING_DETECT_50_HZ
             60 -> return antibandingModeFor(AntiFlicker.Hz60)
         }
     }

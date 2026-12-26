@@ -11,6 +11,7 @@
 #include "tonemap/TonemapMath.h"
 #include "tonemap/Types.h"
 #include "tonemap/Version.h"
+#include "tonemap/VideoYuv.h"
 #include "tonemap/look/LookPixelStage.h"
 #include "tonemap/look/LookTonemap.h"
 #include "tonemap/lut/LutChain.h"
@@ -119,6 +120,8 @@ struct TonemapRecordInfo {
     // Per-frame controls. aePostGain is supplied externally by the exposure
     // controller through the application; TonemapEngine does not derive AE.
     TonemapParams params = TonemapPresets::NeutralBaseline().params;
+    // NV12/P010 variants use this instead of output.view, with the same output extent.
+    VideoYuvTarget yuv{};
 };
 
 // The Grade sliders packed for the UltraHDR HDR tap (gainmap.comp), std140

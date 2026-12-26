@@ -364,7 +364,8 @@ internal fun PhysicalCaptureLayout(
                 onOpenAspect = { openAspectPanel() },
                 controlsEnabled = !panelVisible && !editing
             )
-            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds().background(Color.Black)) {
+            val backdrop = if (LocalScreenFlash.current) Color.White else Color.Black
+            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds().background(backdrop)) {
                 val contentPosition = Modifier.offset { IntOffset(0, bodyShift()) }
                 val bodySemantics = if (panelVisible && !editing) Modifier.semantics { hideFromAccessibility() } else Modifier
                 Box(Modifier.fillMaxSize().then(contentPosition).then(bodySemantics)) {
@@ -548,6 +549,7 @@ internal fun PhysicalCaptureLayout(
             }
             if (arrangement.monitorStrip) Box(
                 Modifier.fillMaxWidth().height(CaptureDimens.MonitorHeight)
+                    .screenFlashPanel(LocalScreenFlash.current)
                     .background(Color.Black)
             ) {
                 if (isVideo && videoControls.recording) VideoTimingMonitor(videoControls, showAudioMeter = false)

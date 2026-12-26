@@ -3,6 +3,10 @@ package com.rawr.camera.settings.preferences
 import com.rawr.camera.settings.model.AgxCatalog
 import com.rawr.camera.settings.model.FilmPreset
 import com.rawr.camera.settings.model.FlashMode
+import com.rawr.camera.settings.model.LensCamera
+import com.rawr.camera.settings.model.LensExposure
+import com.rawr.camera.settings.model.LensProfile
+import com.rawr.camera.settings.model.ScreenFlashSettings
 import com.rawr.camera.settings.model.LookSettings
 import com.rawr.camera.settings.model.rextoneReferencesFromJson
 import com.rawr.camera.settings.model.toJson
@@ -76,12 +80,35 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
             }.map(::decode)
 
     /** One-time addition to existing lens lists; removals made after this update stay removed. */
-    internal suspend fun seedBundledDcps(deviceDefaults: List<com.rawr.camera.settings.model.LensProfile>) {
-        if (deviceDefaults.none { it.image.availableDcps.isNotEmpty() }) return
-        dataStore.edit { seedBundledDcps(it, deviceDefaults) }
+    internal suspend fun seedLensDefaults(profileId: String, deviceDefaults: List<LensProfile>) {
+        if (profileId != "vivo_x200_ultra" && deviceDefaults.none { it.image.availableDcps.isNotEmpty() }) return
+        dataStore.edit { p ->
+            seedBundledDcps(p, deviceDefaults)
+            if (profileId == "vivo_x200_ultra") seedUltrawideIso(p, deviceDefaults)
+        }
     }
 
-    internal fun seedBundledDcps(p: MutablePreferences, deviceDefaults: List<com.rawr.camera.settings.model.LensProfile>) {
+    // Saved lens lists replace the built-in profile. Upgrade the old range once,
+    // matching the camera rather than an editable label (14, H14, or a renamed copy).
+    internal fun seedUltrawideIso(p: MutablePreferences, deviceDefaults: List<LensProfile>) {
+        if ((p[Keys.schemaVersion] ?: LEGACY_SCHEMA_VERSION) > CURRENT_SCHEMA_VERSION ||
+            p[Keys.ultrawideIsoSeeded] == true) return
+        val camera = LensCamera("4")
+        val range = deviceDefaults.firstOrNull { it.camera == camera }?.image?.exposure ?: return
+        LensProfileCodec.decode(p[Keys.lensProfiles])?.let { lenses ->
+            val updated = lenses.map { lens ->
+                val old = lens.image.exposure
+                val defaultIso = old == LensExposure() || (old.extended && old.isoMax == 0)
+                if (lens.camera == camera && defaultIso) {
+                    lens.image { copy(exposure = range.copy(shutterMaxNs = old.shutterMaxNs)) }
+                } else lens
+            }
+            if (updated != lenses) p[Keys.lensProfiles] = LensProfileCodec.encode(updated)
+        }
+        p[Keys.ultrawideIsoSeeded] = true
+    }
+
+    internal fun seedBundledDcps(p: MutablePreferences, deviceDefaults: List<LensProfile>) {
         if ((p[Keys.schemaVersion] ?: LEGACY_SCHEMA_VERSION) > CURRENT_SCHEMA_VERSION ||
             (p[Keys.bundledDcpVersion] ?: 0) >= BundledDcpProfiles.VERSION ||
             deviceDefaults.none { it.image.availableDcps.isNotEmpty() }) return
@@ -487,6 +514,11 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
             imageTone = legacyTone,
             selfTimer = enumOrDefault(p[Keys.selfTimer], d.selfTimer),
             flashMode = enumOrDefault(p[Keys.flashMode], d.flashMode).let { if (it == FlashMode.Torch) FlashMode.Off else it },
+            videoTorch = p[Keys.videoTorch] ?: d.videoTorch,
+            screenFlash = ScreenFlashSettings(
+                photo = p[Keys.frontPhotoFlash] ?: d.screenFlash.photo,
+                video = p[Keys.frontVideoFlash] ?: d.screenFlash.video
+            ),
             locationTagging = p[Keys.locationTagging] ?: d.locationTagging,
             oisEnabledPreference = p[Keys.ois] ?: d.oisEnabledPreference,
             antiFlicker = enumOrDefault(p[Keys.antiFlicker], d.antiFlicker),
@@ -645,6 +677,8 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
             captureModeId = p[Keys.captureModeId] ?: d.captureModeId,
             videoResolutionId = p[Keys.videoResolutionId] ?: d.videoResolutionId,
             videoFps = p[Keys.videoFps] ?: d.videoFps,
+            // Seed both groups from the shared rate on upgrade, then save independently.
+            videoFrontFps = p[Keys.videoFrontFps] ?: p[Keys.videoFps] ?: d.videoFrontFps,
             videoEncoder = VideoEncoderConfig(
                 bitDepth = p[Keys.videoBitDepth] ?: d.videoEncoder.bitDepth,
                 bitrate1080pMbps = p[Keys.videoBitrate1080pMbps] ?: d.videoEncoder.bitrate1080pMbps,
@@ -717,6 +751,9 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         p[Keys.selfTimer] = v.selfTimer.name
         // Torch keeps the LED lit, so it is never saved: the next launch starts with the flash off.
         p[Keys.flashMode] = (if (v.flashMode == FlashMode.Torch) FlashMode.Off else v.flashMode).name
+        p[Keys.videoTorch] = v.videoTorch
+        p[Keys.frontPhotoFlash] = v.screenFlash.photo
+        p[Keys.frontVideoFlash] = v.screenFlash.video
         p[Keys.locationTagging] = v.locationTagging
         p[Keys.ois] = v.oisEnabledPreference
         p[Keys.antiFlicker] = v.antiFlicker.name
@@ -891,6 +928,7 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         p[Keys.captureModeId] = v.captureModeId
         p[Keys.videoResolutionId] = v.videoResolutionId
         p[Keys.videoFps] = v.videoFps
+        p[Keys.videoFrontFps] = v.videoFrontFps
         val encoder = v.videoEncoder.sanitized()
         p[Keys.videoBitDepth] = encoder.bitDepth
         p[Keys.videoBitrate1080pMbps] = encoder.bitrate1080pMbps
@@ -1040,6 +1078,9 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         val jpegChromaSubsamplingId = stringPreferencesKey("jpeg_chroma_subsampling_id")
         val selfTimer = stringPreferencesKey("self_timer")
         val flashMode = stringPreferencesKey("flash_mode")
+        val videoTorch = booleanPreferencesKey("rear_video_torch")
+        val frontPhotoFlash = booleanPreferencesKey("front_photo_screen_flash")
+        val frontVideoFlash = booleanPreferencesKey("front_video_screen_flash")
         val locationTagging = booleanPreferencesKey("location_tagging")
         val ois = booleanPreferencesKey("ois_enabled")
         val antiFlicker = stringPreferencesKey("anti_flicker")
@@ -1111,6 +1152,7 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         val selectedUserLutProfileId = stringPreferencesKey("selected_user_lut_profile_id")
         val userLutProfiles = stringPreferencesKey("user_lut_profiles")
         val bundledDcpVersion = intPreferencesKey("bundled_dcp_version")
+        val ultrawideIsoSeeded = booleanPreferencesKey("x200_ultrawide_iso_seeded")
         val lensProfiles = stringPreferencesKey("lens_profiles")
         val lastLensId = stringPreferencesKey("last_lens_id")
         // Named for the layout it came from; kept so saved choices survive.
@@ -1196,6 +1238,7 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         val captureModeId = stringPreferencesKey("capture_mode_id")
         val videoResolutionId = stringPreferencesKey("video_resolution_id")
         val videoFps = intPreferencesKey("video_fps")
+        val videoFrontFps = intPreferencesKey("video_front_fps")
         val videoBitDepth = intPreferencesKey("video_bit_depth")
         val videoBitrate1080pMbps = intPreferencesKey("video_bitrate_1080p_mbps")
         val videoBitrate4kMbps = intPreferencesKey("video_bitrate_4k_mbps")
@@ -1264,7 +1307,7 @@ object SettingsPreferencesStore {
             defaults, flow {
                 val deviceDefaults = DeviceLensDefaults.lenses
                 BundledDcpProfiles.install(context.applicationContext, deviceDefaults)
-                repository.seedBundledDcps(deviceDefaults)
+                repository.seedLensDefaults(DeviceLensDefaults.profileId, deviceDefaults)
                 emitAll(repository.values)
             }, repository::save, scope,
             onChanged = { values ->

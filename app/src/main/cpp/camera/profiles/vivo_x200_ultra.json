@@ -2,7 +2,7 @@
   "id": "vivo_x200_ultra",
   "schema": 2,
   "name": "vivo X200 Ultra",
-  "version": 1,
+  "version": 2,
   "match": {
     "models": ["V2454A", "V2454", "V2454DA"],
     "verifiedModels": ["V2454DA"],
@@ -30,6 +30,11 @@
           "static": true,
           "black": [64, 64, 64, 64],
           "white": 1023
+        },
+        "exposure": {
+          "extended": true,
+          "isoMax": 12800,
+          "shutterMaxNs": 0
         },
         "distortion": {
           "model": "rational",
@@ -128,6 +133,11 @@
           "static": true,
           "black": [64, 64, 64, 64],
           "white": 1023
+        },
+        "exposure": {
+          "extended": true,
+          "isoMax": 12800,
+          "shutterMaxNs": 0
         },
         "distortion": {
           "model": "rational",

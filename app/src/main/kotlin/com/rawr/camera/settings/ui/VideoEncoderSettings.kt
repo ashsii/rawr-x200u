@@ -11,6 +11,7 @@ import com.rawr.camera.settings.model.VideoAudioRoute
 import com.rawr.camera.settings.model.VideoAudioSource
 import com.rawr.camera.settings.model.VideoBitrateMode
 import com.rawr.camera.settings.model.VideoEncoderConfig
+import com.rawr.camera.settings.model.videoFpsOrDefault
 import com.rawr.camera.video.VideoEncoderCapabilities
 import com.rawr.camera.video.VideoResolutionMode
 
@@ -64,11 +65,14 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
             }
             SettingDivider()
             val interval = encoder.keyframeInterval
-            val frames = interval.frames(30)
+            val fps = videoFpsOrDefault(state.values.videoFps)
+            val frontFps = videoFpsOrDefault(state.values.videoFrontFps)
+            val frames = interval.frames(fps)
             SettingsRow(
                 "I-frame interval",
                 value = if (frames <= 1) "Every frame"
-                else "${if (interval.wireValue == 1) "0.5" else "${interval.wireValue / 2}"} s · ${interval.frames(24)} / $frames frames"
+                else "${if (interval.wireValue == 1) "0.5" else "${interval.wireValue / 2}"} s" +
+                    if (fps == frontFps) " · $frames frames" else " · $frames rear / ${interval.frames(frontFps)} front"
             )
             CompactChoiceRow(KeyframeInterval.entries, interval, { it.label }) {
                 set(encoder.copy(keyframeInterval = it))
@@ -89,7 +93,12 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
                 ) { set(encoder.copy(maxBFrames = it)) }
             }
             SettingDivider()
-            SettingsRow("GOP at 30 fps", value = VideoEncoderConfig.gopPattern(frames, encoder.maxBFrames))
+            if (fps == frontFps) {
+                SettingsRow("GOP at $fps fps", value = VideoEncoderConfig.gopPattern(frames, encoder.maxBFrames))
+            } else {
+                SettingsRow("Rear GOP at $fps fps", value = VideoEncoderConfig.gopPattern(frames, encoder.maxBFrames))
+                SettingsRow("Front GOP at $frontFps fps", value = VideoEncoderConfig.gopPattern(interval.frames(frontFps), encoder.maxBFrames))
+            }
         }
         SettingsGroup(
             title = "Audio",

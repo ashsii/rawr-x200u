@@ -94,7 +94,7 @@ object CaptureFixtures {
             ),
         manualFocus = ManualFocusCapability(supported = true, distanceReadoutTrustworthy = false),
         tapAfSupported = true,
-        fpsChoices = listOf(24, 30, 60),
+        fpsChoices = com.rawr.camera.settings.model.VIDEO_FPS_CHOICES,
         stabilizationOptions = listOf("Off", "Optical", "Electronic"),
         supportedWhiteBalanceModes = WhiteBalanceMode.entries.filter { it != WhiteBalanceMode.ManualTempTint }.toSet(),
         manualWhiteBalanceSupported = true

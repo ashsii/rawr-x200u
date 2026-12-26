@@ -61,6 +61,15 @@ CameraSessionCadenceApplyResult applyCameraSessionCadence(CameraRequest* request
     return result;
 }
 
+// Preserve the actual template and vendor keys for the fallback attempt and
+// for Photo. An edited X200 profile has id "user", not the built-in id.
+std::unique_ptr<CameraRequest> makeVideoRecordRequest(const CameraRequest& preview) {
+    auto request = preview.copy();
+    const uint8_t intent = ACAMERA_CONTROL_CAPTURE_INTENT_VIDEO_RECORD;
+    if (!request || request->setU8(ACAMERA_CONTROL_CAPTURE_INTENT, 1, &intent) != kRequestOk) return nullptr;
+    return request;
+}
+
 CameraControlApplyResult applyCameraControlState(CameraRequest* request, const CameraControlState& state,
                                                  const CameraMeteringRequest& metering) {
     CameraControlApplyResult result{};
@@ -74,8 +83,7 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     // The flash AE mode stays on the repeating request while Auto / On is set; the camera needs it settled
     // there to fire the flash (and the AF assist).
     const bool aeFlash = state.exposureMode != ExposureControlMode::Manual && (state.flashMode == 1 || state.flashMode == 2);
-    const bool rawrAe = state.exposureMode != ExposureControlMode::Manual && state.rawrAeActive && !aeFlash &&
-                        state.rawrAeExposureTimeNs > 0 && state.rawrAeSensitivity > 0;
+    const bool rawrAe = camera2_priority::usesRawrPair(state);
     // rawr AE is AE OFF with the app-solved pair: the same sensor ownership as M.
     const bool manual = state.exposureMode == ExposureControlMode::Manual || rawrAe;
     const uint8_t ae = manual ? ACAMERA_CONTROL_AE_MODE_OFF
@@ -94,16 +102,7 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
 
     // AE priority is a distinct Camera2 mode (API 36). Explicitly write OFF for
     // ordinary Auto/Manual requests because this ACaptureRequest object is reused.
-    uint8_t aePriority = camera2_priority::kOff;
-    // rawr AE owns S/I itself (AE OFF); otherwise only the HAL's own modes.
-    // S/I with neither owner (rawr ineligible, e.g. video) runs as Auto.
-    if (!rawrAe && state.exposureMode == ExposureControlMode::ShutterPriority &&
-        state.capabilities.halShutterPrioritySupported) {
-        aePriority = camera2_priority::kSensorExposureTimePriority;
-    } else if (!rawrAe && state.exposureMode == ExposureControlMode::IsoPriority &&
-               state.capabilities.halIsoPrioritySupported) {
-        aePriority = camera2_priority::kSensorSensitivityPriority;
-    }
+    const uint8_t aePriority = camera2_priority::forRequest(state);
     result.halPriorityMode = aePriority != camera2_priority::kOff;
     if (state.capabilities.aePriorityTagAvailable) {
         if (state.capabilities.minimalRequestDefaults && aePriority == camera2_priority::kOff) {
@@ -122,21 +121,28 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     // Auto gets the user-configured floor (default 15) so the HAL can prefer
     // longer exposure over post-raw digital boost in low light; 30 == off and
     // restores template behavior. Manual removes the entry.
-    if (const auto fps = cameraTargetFpsRange(state, aePriority != camera2_priority::kOff)) {
+    const auto fps = cameraTargetFpsRange(state, aePriority != camera2_priority::kOff);
+    if (fps) {
         result.aeTargetFpsRequested = true;
         result.aeTargetFpsStatus =
             request->setI32(ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps->data());
     } else if (!state.capabilities.keepTemplateEntries) {
         (void)request->setI32(ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 0, nullptr);
+    } else {
+        // Gated vivo lenses cannot clear template entries. Don't leave a reused
+        // request in the fast readout when returning to normal preview or Photo.
+        RequestEntry previous{};
+        if (request->get(ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, &previous) == kRequestOk &&
+            previous.count == 2 && previous.data.i32 && previous.data.i32[1] > 30 &&
+            cameraSupportsFixedFps(state.capabilities, 30)) {
+            const int32_t normal[] = {30, 30};
+            (void)request->setI32(ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, normal);
+        }
     }
 
-    // rawr AE in video mode holds the video preview cadence, as recording does.
-    const int64_t framePeriodNs = state.recordingFps > 0 ? 1'000'000'000LL / state.recordingFps
-                                  : rawrAe && state.videoMode && state.videoPreviewFps > 0
-                                      ? 1'000'000'000LL / state.videoPreviewFps
-                                      : 0;
+    const int64_t framePeriodNs = cameraVideoFramePeriodNs(state, rawrAe);
     const int64_t exposureMaximum = framePeriodNs > 0
-        ? std::min(state.capabilities.exposureTimeMaxNs, framePeriodNs)
+        ? std::min(state.capabilities.exposureTimeMaxNs, cameraVideoExposureMaxNs(state, rawrAe))
         : state.capabilities.exposureTimeMaxNs;
     // M: shutters past the viewfinder cap run only on capture (ViewfinderExposure.h).
     const auto manualPair = viewfinderManualPair(state);
@@ -158,7 +164,7 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
         (void)request->setI64(ACAMERA_SENSOR_EXPOSURE_TIME, 1, &exposure);
         (void)request->setI32(ACAMERA_SENSOR_SENSITIVITY, 1, &sensitivity);
 
-        if (state.capabilities.maxFrameDurationNs > 0) {
+        if (state.capabilities.maxFrameDurationNs > 0 || framePeriodNs > 0) {
             constexpr int64_t kThirtyFpsFrameNs = 33333333LL;
             const int64_t frameDuration = framePeriodNs > 0 ? framePeriodNs :
                 std::min(state.capabilities.maxFrameDurationNs, std::max(kThirtyFpsFrameNs, exposure));

@@ -12,6 +12,10 @@ import com.rawr.camera.settings.model.effectiveLensProfiles
 import com.rawr.camera.settings.model.filmNumericBase
 import com.rawr.camera.integration.NativeCaptureScreenController
 import com.rawr.camera.integration.RawPreviewCoordinator
+import com.rawr.camera.integration.ScreenLight
+import com.rawr.camera.integration.screenLights
+import com.rawr.camera.model.CaptureMode
+import com.rawr.camera.model.CaptureOutputFormat
 import com.rawr.camera.integration.StillCaptureCoordinator
 import com.rawr.camera.model.FilmSimQuickState
 import com.rawr.camera.model.HighlightQuickMode
@@ -38,6 +42,7 @@ import com.rawr.camera.settings.model.FilmSimSpecs
 import com.rawr.camera.settings.model.SettingsCatalog
 import com.rawr.camera.settings.model.withRenderProfile
 import com.rawr.camera.settings.model.SettingsValues
+import com.rawr.camera.settings.model.VIDEO_FPS_CHOICES
 import com.rawr.camera.settings.model.withMaster
 import com.rawr.camera.settings.model.options
 import com.rawr.camera.settings.model.persistedId
@@ -54,6 +59,7 @@ import com.rawr.camera.settings.model.isLookModified
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -87,10 +93,13 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             com.rawr.camera.video.VideoAudioInput.of(latestSettings.videoEncoder.sanitized()))
     /** Startup diagnostics use the same optimistic owner, including when preferences are still loading. */
     fun applyStartupVideoOverrides(resolution: VideoResolutionMode?, fps: Int?) {
-        if (resolution == null && fps == null) return
+        val validFps = fps?.takeIf { it in VIDEO_FPS_CHOICES }
+        if (resolution == null && validFps == null) return
+        val front = controller.state.value.frontFacing
         val next = settingsEditor.update { current -> current.copy(
             videoResolutionId = resolution?.persistedId() ?: current.videoResolutionId,
-            videoFps = fps?.takeIf { it == 24 || it == 30 } ?: current.videoFps
+            videoFps = if (!front && validFps != null) validFps else current.videoFps,
+            videoFrontFps = if (front && validFps != null) validFps else current.videoFrontFps
         ) }
         controller.dispatch(next.capturePreferences())
         settingsSync.updatePreviewCrop(controller.state.value.captureMode, controller.state.value.videoResolution)
@@ -125,7 +134,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     val controller: CaptureScreenController =
         NativeCaptureScreenController(
             previewCoordinator,
-            onCaptureQueued = stillCaptureCoordinator::enqueueCapture,
+            onCaptureQueued = ::enqueuePhoto,
             requestStillCapture = stillCaptureCoordinator::capture,
             foregroundToken = foreground::token,
             pollStillCompletion = stillCaptureCoordinator::pollCompletion,
@@ -149,6 +158,22 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             }
         )
 
+    private fun enqueuePhoto(format: CaptureOutputFormat) {
+        val state = controller.state.value
+        if (state.captureMode != CaptureMode.Photo || !state.screenFlashEnabled) {
+            stillCaptureCoordinator.enqueueCapture(format)
+            return
+        }
+        val token = foreground.token()
+        val lens = state.selectedLensId
+        stillCaptureCoordinator.enqueueCapture(format) {
+            awaitScreenLight(token, settleMs = 350)?.takeIf {
+                val current = controller.state.value
+                current.captureMode == CaptureMode.Photo && current.selectedLensId == lens
+            }?.plus(100_000_000L) // Exclude frames from the display's initial brightness ramp.
+        }
+    }
+
     private val settingsSync by lazy {
         com.rawr.camera.integration.CaptureSettingsSync(
             viewModelScope, settingsEditor.values, { latestSettings }, previewCoordinator, controller,
@@ -163,6 +188,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     val recording = com.rawr.camera.video.RecordingCoordinator(
         controller = controller,
         startRecorder = { gps -> recordingBackend.start(recordingOptions, gps) },
+        prepareScreenFlash = ::prepareVideoLight,
         clockNs = android.os.SystemClock::elapsedRealtimeNanos,
         foregroundToken = foreground::token,
         validateAccess = cameraLocation::validateAccess,
@@ -174,6 +200,28 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     )
+    // Keep the same light through shutter presses, recording, and mode changes
+    // where both modes have screen flash enabled.
+    internal val screenLight: StateFlow<ScreenLight?> =
+        screenLights(controller.state.map { it.screenFlashEnabled }, foreground)
+            .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, null)
+
+    private suspend fun prepareVideoLight() {
+        if (!controller.state.value.screenFlashEnabled) return
+        awaitScreenLight(foreground.token(), settleMs = 120)
+    }
+
+    private suspend fun awaitScreenLight(token: Any?, settleMs: Long): Long? {
+        if (token == null || foreground.token() !== token || !controller.state.value.screenFlashEnabled) return null
+        return kotlinx.coroutines.withTimeoutOrNull(1_500) {
+            val light = screenLight.first { it?.foregroundToken === token } ?: return@withTimeoutOrNull null
+            val presented = light.awaitSettled(settleMs, android.os.SystemClock::elapsedRealtimeNanos)
+            presented.takeIf {
+                foreground.token() === token && screenLight.value === light && controller.state.value.screenFlashEnabled
+            }
+        }
+    }
+
     private var captureVisible = false
     private var previewStopJob: kotlinx.coroutines.Job? = null
 
@@ -214,7 +262,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
-            controller.state.map { listOf(it.captureMode, it.flashMode, it.videoTorch, it.selectedLensId) }
+            controller.state.map { it.selectedLensId to it.hardwareFlashMode }
                 .distinctUntilChanged().collect { settingsSync.updateFlash(controller.state.value) }
         }
         viewModelScope.launch {

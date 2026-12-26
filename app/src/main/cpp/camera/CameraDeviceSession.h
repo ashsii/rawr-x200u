@@ -16,6 +16,7 @@
 #include "camera/SessionRecipe.h"
 #include "camera/SessionRecipeLog.h"
 #include "camera/CameraRouting.h"
+#include "camera/VivoDcg14.h"
 #include "metadata/CameraContextMetadata.h"
 namespace rawrcam::camera {
 struct CameraReaderRetirement {
@@ -38,6 +39,8 @@ class CameraDeviceSession final {
     // has opened before: the id comes back once the HAL finishes closing the device (after a forced close).
     bool lastSelectRejectedTransient() const noexcept { return selectRejectedTransient_; }
     CameraControlState initialControls(const LensRoute& route) const;
+    // The camera's sensor modes in vendor index order (VivoDcg14.h); nullopt when it can't be read right now.
+    std::optional<std::vector<vivo_dcg14::SensorMode>> sensorModes(const std::string& cameraId) const;
     // Releases the controller lock while waiting; stillCurrent is checked with
     // that lock held before touching session state after each wait.
     bool open(const LensRoute&, CameraCallbacks&, const Diagnostic&, std::unique_lock<std::mutex>&,
@@ -114,6 +117,8 @@ class CameraDeviceSession final {
     bool deviceKept() const noexcept { return deviceKept_; }
     // True when the last successful open() reused a kept device instead of opening one.
     bool lastOpenReused() const noexcept { return lastOpenReused_; }
+    // True when the last open() failed because the vendor gate was refused, before any camera was opened.
+    bool lastOpenGateRefused() const noexcept { return lastOpenGateRefused_; }
     bool hasSession() const noexcept { return session_ != nullptr || closingSession_ != nullptr; }
     CameraRequest* request() const noexcept { return request_.get(); }
     CameraSessionDriver* session() const noexcept { return session_.get(); }
@@ -214,6 +219,7 @@ class CameraDeviceSession final {
     std::string keepForCameraId_;  // set by keepDeviceForNextOpen, consumed by release()
     bool deviceKept_ = false;      // device_ stays open between release() and the next open()
     bool lastOpenReused_ = false;
+    bool lastOpenGateRefused_ = false;
     bool selectRejectedTransient_ = false;
     std::set<std::string> seenCameraIds_;  // camera ids whose characteristics were read in this process
     std::string keptCameraId_;

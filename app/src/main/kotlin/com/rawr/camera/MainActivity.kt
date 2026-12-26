@@ -23,6 +23,7 @@ import com.rawr.camera.model.CaptureMode
 import com.rawr.camera.settings.SettingsActivity
 import com.rawr.camera.ui.CaptureRoute
 import com.rawr.camera.ui.CaptureTheme
+import com.rawr.camera.ui.ScreenFlashHost
 import com.rawr.camera.ui.controls.VideoControlState
 import com.rawr.camera.video.AvSyncProbe
 import com.rawr.camera.video.P010WriterProbe
@@ -30,6 +31,7 @@ import com.rawr.camera.video.VideoCapabilityProbe
 import com.rawr.camera.video.VideoEncoderProbe
 import com.rawr.camera.video.VideoResolutionMode
 import com.rawr.camera.video.VideoVulkanProbe
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -41,6 +43,7 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     private val captureViewModel: CaptureViewModel by viewModels()
     private var started = false
+    private var customShutter: ShutterKey? = null
     private var startGeneration = 0L
     private var diagnosticCapturePending = false
     private var highlightReplayPending = false
@@ -77,7 +80,7 @@ class MainActivity : ComponentActivity() {
                 null
             },
             fps = if (intent.hasExtra("raw_video_fps")) {
-                intent.getIntExtra("raw_video_fps", 30).takeIf { it == 24 || it == 30 }
+                intent.getIntExtra("raw_video_fps", 30)
             } else {
                 null
             }
@@ -197,6 +200,8 @@ class MainActivity : ComponentActivity() {
                     Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
                 }
             }
+            val light by captureViewModel.screenLight.collectAsStateWithLifecycle()
+            ScreenFlashHost(window, light) {
             CaptureTheme {
                 CaptureRoute(
                     controller = captureViewModel.controller,
@@ -249,6 +254,7 @@ class MainActivity : ComponentActivity() {
                     ),
                     onToggleVideoRecording = ::toggleVideoRecording
                 )
+            }
             }
         }
     }
@@ -358,6 +364,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        customShutter = ShutterKey.load(this)
+        CameraButtonService.viewfinder = WeakReference(this)
         // Opened as Android's camera (CameraIntentActivity): Photo, or Video for the video camera action.
         CameraIntentRequest.take()?.let { captureViewModel.controller.dispatch(com.rawr.camera.architecture.SetCaptureMode(it)) }
         captureViewModel.foreground.resume(this)
@@ -370,6 +378,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        if (CameraButtonService.viewfinder?.get() === this) CameraButtonService.viewfinder = null
         captureViewModel.setUiPresentationActive(false)
         captureViewModel.foreground.pause(this)
         super.onPause()
@@ -384,17 +393,20 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    // Volume down is a hardware shutter: photo capture, or start/stop in video.
-    // Held-key repeats are dropped so one press is one shot, and the key is
-    // consumed so the system volume panel never appears over the viewfinder.
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return super.onKeyDown(keyCode, event)
-        if (started && event.repeatCount == 0) triggerShutter()
-        return true
+    // Handle the shutter before a focused view can consume the press.
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!started || !ShutterKey.matches(event.keyCode, event.scanCode, customShutter)) {
+            return super.dispatchKeyEvent(event)
+        }
+        return when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (event.repeatCount == 0) triggerShutter()
+                true
+            }
+            KeyEvent.ACTION_UP -> true
+            else -> super.dispatchKeyEvent(event)
+        }
     }
-
-    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) true else super.onKeyUp(keyCode, event)
 
     private fun triggerShutter() {
         if (captureViewModel.controller.state.value.captureMode == CaptureMode.Video) {

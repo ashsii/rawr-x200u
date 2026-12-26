@@ -25,15 +25,19 @@
 #include <thread>
 #include <utility>
 
+#include "camera/CameraAePriority.h"
 #include "camera/CameraCallbacks.h"
 #include "camera/CameraControlCapabilities.h"
 #include "camera/CameraDeviceSession.h"
 #include "camera/CameraFocusControls.h"
 #include "camera/CameraProfileJson.h"
+#include "camera/CameraRequestCadence.h"
+#include "camera/CameraRequestControls.h"
 #include "camera/CameraRequestPipeline.h"
 #include "camera/CameraResultProcessor.h"
 #include "camera/CameraStartLadder.h"
 #include "camera/CameraWhiteBalanceControls.h"
+#include "camera/CaptureControlMemory.h"
 #include "camera/FullSizeSequence.h"
 #include "camera/SessionRecipe.h"
 #include "camera/VendorGatePreset.h"
@@ -41,8 +45,11 @@
 #include "camera/StillFocus.h"
 #include "camera/StillExposureGuard.h"
 #include "camera/ViewfinderExposure.h"
+#include "camera/VivoDcg14.h"
+#include "diagnostics/logging/RuntimeTraceRecorder.h"
 #include "geometry/OrientationTransform.h"
 #include "metadata/MetadataDiagnostics.h"
+#include "video/ContextKeptArea.h"
 
 namespace rawrcam::camera {
 namespace {
@@ -128,6 +135,57 @@ struct NativeCameraController::Impl final : CameraEventSink {
     CameraFocusControls focusControls;
     CameraSpotMeteringControls spotMetering;
     CameraCadencePolicy cadencePolicy;
+    CaptureControlMemory captureControlMemory;
+    std::string captureControlStorePath;
+    int64_t saveCaptureControlsAtMs = 0;
+    uint64_t whiteBalanceRevision = 0;  // Reject picks measured for a previous mode, lens or WB edit.
+    CaptureControlIntent& captureIntentLocked() {
+        return captureControlMemory.forCapture(control.capabilities.frontFacing, cadencePolicy.videoMode());
+    }
+    CaptureControlIntent& editCaptureIntentLocked() {
+        // Coalesce a drag on the existing camera clock, never write per detent or frame.
+        if (!captureControlStorePath.empty()) saveCaptureControlsAtMs = monotonicMs() + 300;
+        return captureIntentLocked();
+    }
+    void saveCaptureControlsLocked() {
+        if (!saveCaptureControlsAtMs || captureControlStorePath.empty()) return;
+        saveCaptureControlsAtMs = 0;
+        const auto temp = captureControlStorePath + ".tmp";
+        std::ofstream out(temp);
+        captureControlMemory.write(out);
+        out.close();
+        if (!out || std::rename(temp.c_str(), captureControlStorePath.c_str()) != 0)
+            diag("CAMERA_CONTROL_STORE_SAVE_FAILED");
+    }
+    bool waitingForPriority = false;
+
+    void clearRawrAePairLocked() {
+        rawrAePending.store(0, std::memory_order_relaxed);
+        control.rawrAeActive = false;
+    }
+
+    void restoreExposureLocked() {
+        const auto& intent = captureIntentLocked().exposure;
+        intent.restore(control, cadencePolicy);
+        // Vendor sensor modes can advertise S/I only after ISO calibration finishes.
+        waitingForPriority = control.exposureMode != intent.mode &&
+                             (intent.mode == ExposureControlMode::ShutterPriority ||
+                              intent.mode == ExposureControlMode::IsoPriority);
+        clearRawrAePairLocked();
+    }
+
+    void restoreWhiteBalanceLocked() {
+        ++whiteBalanceRevision;
+        captureIntentLocked().whiteBalance.restore(control);
+        control.hasLastHalAwbGains = false;
+        control.hasLastHalNeutral = false;
+    }
+
+    void applyWhiteBalanceEditLocked() {
+        ++whiteBalanceRevision;
+        editCaptureIntentLocked().whiteBalance.remember(control);
+        submitRepeatingLocked();
+    }
     mutable std::mutex mutex;
     std::condition_variable captureChanged;
     FullSizeSequence fullSizeSequence;
@@ -204,12 +262,27 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // Generation the start ladder watches for its first frame; 0 = none. Lets
     // per-frame and capture-failure callbacks skip the mutex.
     std::atomic<uint64_t> ladderGeneration{0};
+    // vivo X200 Ultra 14-bit DCG readout (VivoDcg14.h). The tables are each camera's sensor modes as last read at a
+    // start; the key names the readout the running session was started with ("" = the lens's own route).
+    bool dcg14Enabled = true;
+    std::map<std::string, std::vector<vivo_dcg14::SensorMode>> dcg14Tables;
+    vivo_dcg14::ReadoutHealth dcg14Health;
+    std::optional<LensRoute> dcg14Route;
+    std::string dcg14Key;
+    bool dcg14RestartPending = false;
+    // Generation of the running 14-bit start; 0 = none. Lets per-frame and capture-failure callbacks skip the mutex.
+    std::atomic<uint64_t> dcg14Generation{0};
+    // Same generation until its first accepted frame.
+    std::atomic<uint64_t> dcg14AwaitingFrame{0};
+    // Highest code of the last sampled frame, packed as generation << 16 | code (0 = none): the frame lane writes it,
+    // the camera lane judges it.
+    std::atomic<uint64_t> dcg14Sample{0};
     std::string accessRoute = "direct";
     uint32_t fullSizeBurstLimit = 0;
     bool fullSizeBurstSequential = false;
     bool oisEnabledPreference = true;
     bool faceDetectionPreference = true;
-    // User preference to bypass Camera2 AE priority; the HAL's advertised
+    // User preference to bypass all priority modes; the HAL's advertised
     // support is kept so the preference can be turned back off live.
     bool aePriorityDisabledPreference = false;
     bool halShutterPriority = false;
@@ -226,6 +299,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     NativeCameraController::RawrAeContext rawrAePublished;
     int autoMinFpsPreference = 15;
     int recordingFpsPreference = 0;
+    std::optional<CameraVideoRateProbe> rateProbe;
     // Ingress toggle, mirrored from SessionEngine for diagnostics. The bridge
     // allocation / AHB reader usage is fixed at session configure time, so the
     // value logged at SELECTION is the one this session configures with —
@@ -273,6 +347,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::unique_lock<std::mutex> lock(mutex);
         if (lensId == value) return;
         startLadder.resetGivenUp();
+        dcg14Health.userRetry();
         clearSelectRetryLocked();
 
         const bool restart = active;
@@ -369,6 +444,98 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 forcedFormat == "raw10" ? geometry::RawPixelFormat::Raw10 : geometry::RawPixelFormat::Raw16, 0, 0};
         }
         return route;
+    }
+
+    bool dcg14DeviceLocked() const {
+        return dcg14Enabled && builtInMatch.profileId == vivo_dcg14::kProfileId && profileIdFromSetprop().empty() &&
+               javaCameraBackendInstalled();
+    }
+    // The 14-bit readout this lens takes in the current mode and frame rate, judged on the tables read so far;
+    // nullopt keeps the lens's own route.
+    std::optional<vivo_dcg14::Readout> dcg14ReadoutLocked(const LensRoute& route) const {
+        if (!dcg14DeviceLocked() || !vivo_dcg14::lensEligible(route, cadencePolicy.videoMode())) return std::nullopt;
+        const auto table = dcg14Tables.find(route.cameraId);
+        if (table == dcg14Tables.end()) return std::nullopt;
+        const auto readout = vivo_dcg14::pickReadout(route.cameraId, table->second,
+                                                     cadencePolicy.videoMode() ? cadencePolicy.videoFps() : 0);
+        if (!readout || !dcg14Health.allowed(vivo_dcg14::readoutKey(route.cameraId, *readout))) return std::nullopt;
+        return readout;
+    }
+    // A start: reads the camera's sensor modes again (mounting or removing the driver restarts the camera service, and
+    // with it this session) and switches the route to the 14-bit readout when the running driver offers it.
+    bool startDcg14Locked(LensRoute& route) {
+        dcg14Generation.store(0, std::memory_order_release);
+        dcg14AwaitingFrame.store(0, std::memory_order_release);
+        dcg14Sample.store(0, std::memory_order_release);
+        dcg14Health.stopped();
+        dcg14Route.reset();
+        dcg14Key.clear();
+        dcg14RestartPending = false;
+        if (!dcg14DeviceLocked() || !vivo_dcg14::readoutsFor(route.cameraId)) return false;
+        if (auto table = deviceSession.sensorModes(route.cameraId)) dcg14Tables[route.cameraId] = std::move(*table);
+        const auto readout = dcg14ReadoutLocked(route);
+        if (!readout) {
+            if (vivo_dcg14::lensEligible(route, cadencePolicy.videoMode())) {
+                const auto& table = dcg14Tables[route.cameraId];
+                const bool offered = vivo_dcg14::pickReadout(route.cameraId, table, 0).has_value();
+                diag("CAMERA_DCG14_OFF lens=" + route.lensId + " cameraId=" + route.cameraId + " reason=" +
+                     (table.empty() ? "no_sensor_mode_table" : !offered ? "driver_not_active" : "rate_or_failed_start"));
+            }
+            return false;
+        }
+        route = vivo_dcg14::applyReadout(std::move(route), *readout);
+        dcg14Route = route;
+        dcg14Key = vivo_dcg14::readoutKey(route.cameraId, *readout);
+        diag("CAMERA_DCG14 lens=" + route.lensId + " cameraId=" + route.cameraId + " mode=" +
+             std::to_string(readout->mode) + " size=" + std::to_string(readout->width) + "x" +
+             std::to_string(readout->height) + " fps=" + std::to_string(readout->fps) +
+             " capture=" + (cadencePolicy.videoMode() ? "video" : "photo"));
+        return true;
+    }
+    // One 14-bit start given up: the next start of this lens uses its own route.
+    void noteDcg14FailureLocked(const char* reason) {
+        diag("CAMERA_DCG14_FALLBACK lens=" + lensId + " readout=" + dcg14Key + " reason=" + reason +
+             " generation=" + std::to_string(deviceSession.generation()));
+        dcg14Generation.store(0, std::memory_order_release);
+        dcg14AwaitingFrame.store(0, std::memory_order_release);
+    }
+    // Restarts the running lens when the mode, frame rate, setting or a rejected readout now asks for another one.
+    // Waits (on the control tick) for stills and recordings that still own the session.
+    bool updateDcg14Locked(std::unique_lock<std::mutex>& lock, const char* reason) {
+        dcg14RestartPending = false;
+        if (!active || starting || shutDown || !deviceSession.hasDevice()) return false;
+        const auto route = selectedRouteLocked();
+        if (!route) return false;
+        const auto readout = dcg14ReadoutLocked(*route);
+        const std::string wanted = readout ? vivo_dcg14::readoutKey(route->cameraId, *readout) : std::string();
+        if (wanted == dcg14Key) return false;
+        if (control.recordingFps > 0 || fullSizeSequence.busy() || photoSessionBusyLocked() || retainFullSizeFocus ||
+            longExposureTag.load(std::memory_order_relaxed) != 0) {
+            dcg14RestartPending = true;
+            return false;
+        }
+        diag("CAMERA_DCG14_SWITCH lens=" + lensId + " from=" + (dcg14Key.empty() ? "own" : dcg14Key) + " to=" +
+             (wanted.empty() ? "own" : wanted) + " reason=" + reason);
+        active = false;
+        if (!retireSessionLocked(lock, std::chrono::seconds(3), "CAMERA_DCG14_SWITCH"))
+            forceRetireSessionLocked(lock, "CAMERA_DCG14_SWITCH");
+        teardownCameraResourcesLocked(lock);
+        active = true;
+        startLocked(lock);
+        return true;
+    }
+    void setDcg14EnabledValue(bool enabled) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (dcg14Enabled == enabled) return;
+        dcg14Enabled = enabled;
+        dcg14Health.forgetAll();
+        diag(std::string("CAMERA_DCG14_PREFERENCE enabled=") + (enabled ? "true" : "false"));
+        // Switched on while running on the lens's own route: its table may never have been read.
+        if (enabled && dcg14DeviceLocked())
+            if (const auto route = selectedRouteLocked(); route && vivo_dcg14::readoutsFor(route->cameraId))
+                if (auto table = deviceSession.sensorModes(route->cameraId))
+                    dcg14Tables[route->cameraId] = std::move(*table);
+        updateDcg14Locked(lock, "setting");
     }
 
     // Long frames are capped by the handheld shutter limit and the manual
@@ -887,7 +1054,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto& context = deviceSession.cameraContext();
         if (!context || !deviceSession.sensorModeOverridden()) return {};
         std::string key = context->cameraId + "/" + context->lensId + "/" + profile.id;
-        if (const auto route = selectedRouteLocked()) {
+        if (const auto route = dcg14Route ? dcg14Route : selectedRouteLocked()) {
             std::ostringstream keys;
             keys.precision(17);
             for (const auto& setting : route->vendorKeys) {
@@ -958,9 +1125,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
         }
     }
     bool sensitivityProbeEligibleLocked() const {
-        // rawr AE needs the coordinate too: it refuses to run without it.
-        return rawrAeConfig.enabled && deviceSession.sensorModeOverridden() &&
-               control.capabilities.manualExposureSupported && !control.videoMode && control.recordingFps <= 0;
+        // Both Rawr AE and Device AE's automatic ISO fallback need the coordinate.
+        const bool needsSolver = rawrAeConfig.enabled || (!halShutterPriority && !aePriorityDisabledPreference);
+        return needsSolver && deviceSession.sensorModeOverridden() &&
+               control.capabilities.manualExposureSupported && control.recordingFps <= 0 &&
+               // The 60 fps 14-bit readout only ever starts in Video, so it is measured there, before recording.
+               (!control.videoMode || !dcg14Key.empty());
     }
     bool probeSensitivityCoordinateLocked() {
         if (!control.appliedExposureTimeNs || *control.appliedExposureTimeNs <= 0) return false;
@@ -997,17 +1167,27 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (fullSizeSequence.failed() || (fullSizeSequence.busy() && !preparingFocus)) return false;
         if (deviceSession.viewfinderSessionDown()) return false;
         // Flash: the wanted mode rides every repeating request (kept across sessions; no flash, none).
-        control.flashMode = deviceSession.cameraContext() && deviceSession.cameraContext()->hasFlashInfoAvailable &&
-                !deviceSession.cameraContext()->flashInfoAvailable ? 0 : flashModeWanted;
+        // A front lens uses the display, never a rear LED setting left over during a lens change.
+        const auto& context = deviceSession.cameraContext();
+        const bool noLed = control.capabilities.frontFacing ||
+                           (context && context->hasFlashInfoAvailable && !context->flashInfoAvailable);
+        control.flashMode = noLed ? 0 : flashModeWanted;
         control.flashTorchLevel = deviceSession.cameraContext() ? deviceSession.cameraContext()->flashStrengthMaxLevel : 0;
         // AF triggers go out once, as a one-shot copy after the repeating
         // request (which keeps the new AF mode / region at IDLE).
         auto metering = meteringRequestLocked();
         const auto trigger = metering.trigger;
         metering.trigger = CameraFocusTrigger::Idle;
-        const bool submitted = requests.submit(deviceSession.session(), deviceSession.request(), control, metering);
+        auto* request = deviceSession.request();
+        std::unique_ptr<CameraRequest> videoRequest;
+        if (control.useVideoRecordIntent && request) {
+            videoRequest = makeVideoRecordRequest(*request);
+            if (!videoRequest) return false;
+            request = videoRequest.get();
+        }
+        const bool submitted = requests.submit(deviceSession.session(), request, control, metering);
         if (submitted && trigger != CameraFocusTrigger::Idle) {
-            if (requests.captureAfTrigger(deviceSession.session(), deviceSession.request(), control, trigger))
+            if (requests.captureAfTrigger(deviceSession.session(), request, control, trigger))
                 focusControls.finishTrigger();
             else
                 diag(std::string("CAMERA_AF_TRIGGER_FAILED trigger=") +
@@ -1088,7 +1268,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         focusControls.reset(control);
         starting = true;
         LensRoute requestedRoute = *requested;
-        if (const auto outcome = applyCameraApiOverride(requestedRoute, systemProperty("debug.rawr.camera_api"));
+        const bool dcg14 = startDcg14Locked(requestedRoute);
+        // The 14-bit readout runs on Java Camera2 only; the comparison override applies to every other route.
+        if (const auto outcome = dcg14 ? std::string()
+                                       : applyCameraApiOverride(requestedRoute, systemProperty("debug.rawr.camera_api"));
             !outcome.empty())
             diag("CAMERA_API_OVERRIDE lens=" + requestedRoute.lensId + " " + outcome);
         const std::optional<LensRoute> selected =
@@ -1114,14 +1297,18 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return;
         }
         const LensRoute& route = *selected;
-        // Session recreation (notably sensor-mode key changes) must not erase the user's
-        // semantic exposure intent. Preserve request-side controls only when
-        // reopening the same physical camera; a lens/camera change gets a fresh
-        // control state because its legal ranges and capabilities may differ.
+        if (dcg14) {
+            dcg14Health.begin(dcg14Key, deviceSession.generation());
+            dcg14AwaitingFrame.store(deviceSession.generation(), std::memory_order_release);
+            dcg14Generation.store(deviceSession.generation(), std::memory_order_release);
+        }
+        // Restore user choices by facing and capture mode. Focus and the
+        // manual-WB rendering baseline still belong to the sensor.
         const CameraControlState previousControl = control;
         const bool sameCameraRestart =
             !previousControl.capabilities.cameraId.empty() && previousControl.capabilities.cameraId == route.cameraId;
         control = deviceSession.initialControls(route);
+        control.capabilities.frontFacing = deviceSession.cameraContext()->lensFacing == ACAMERA_LENS_FACING_FRONT;
         // Vendor full-size modes: the HAL's S/I priority AE crashes the camera
         // provider once it raises gain (vivo X300 Ultra 50 MP); only rawr AE
         // may own S/I there.
@@ -1132,65 +1319,38 @@ struct NativeCameraController::Impl final : CameraEventSink {
         publishProfileLocked();
         control.focusRequestId = previousControl.focusRequestId;
         control.whiteBalanceRequestId = previousControl.whiteBalanceRequestId;
+        restoreWhiteBalanceLocked();
 
         if (sameCameraRestart) {
-            const auto mode = previousControl.exposureMode;
-            const bool modeSupported =
-                mode == ExposureControlMode::Auto ||
-                (mode == ExposureControlMode::Manual && control.capabilities.manualExposureSupported) ||
-                (mode == ExposureControlMode::ShutterPriority && control.capabilities.shutterPrioritySupported) ||
-                (mode == ExposureControlMode::IsoPriority && control.capabilities.isoPrioritySupported);
-            control.exposureMode = modeSupported ? mode : ExposureControlMode::Auto;
-            control.requestedExposureTimeNs =
-                std::clamp(previousControl.requestedExposureTimeNs, control.capabilities.exposureTimeMinNs,
-                           control.capabilities.exposureTimeMaxNs);
-            control.requestedSensitivity =
-                std::clamp(previousControl.requestedSensitivity, control.capabilities.sensitivityMin,
-                           control.capabilities.sensitivityMax);
-            control.requestedEvSteps = std::clamp(previousControl.requestedEvSteps, control.capabilities.evMinSteps,
-                                                  control.capabilities.evMaxSteps);
-            // Preserve white-balance intent across same-camera restarts (e.g.
-            // sensor-mode key changes). A lens/camera change gets fresh WB state because
-            // the newly read capabilities/seed may differ.
-            const auto wbMode = previousControl.whiteBalanceMode;
-            const bool wbSupported =
-                wbMode == WhiteBalanceControlMode::Auto ||
-                (wbMode == WhiteBalanceControlMode::ManualTempTint && control.capabilities.manualGainsSupported) ||
-                std::find(control.capabilities.supportedAwbModes.begin(), control.capabilities.supportedAwbModes.end(),
-                          static_cast<uint8_t>(wbMode)) != control.capabilities.supportedAwbModes.end();
-            control.whiteBalanceMode = wbSupported ? wbMode : WhiteBalanceControlMode::Auto;
-            control.requestedWhiteBalanceTemperatureK =
-                std::clamp(previousControl.requestedWhiteBalanceTemperatureK, 2000, 10000);
-            control.requestedWhiteBalanceTint = std::clamp(previousControl.requestedWhiteBalanceTint, -50, 50);
-            // Same-sensor restart keeps the manual entry baseline so an
-            // in-progress manual session doesn't snap to absolute gains.
-            // A new camera gets fresh state from readInitial (above).
-            control.manualWhiteBalanceEntryGains = previousControl.manualWhiteBalanceEntryGains;
-            control.hasManualWhiteBalanceEntryGains = previousControl.hasManualWhiteBalanceEntryGains;
-            control.manualWhiteBalanceEntryTempK = previousControl.manualWhiteBalanceEntryTempK;
-            control.manualWhiteBalanceEntryTint = previousControl.manualWhiteBalanceEntryTint;
+            // Keep a live manual entry through a restart of this lens only.
+            if (control.capabilities.lensId == previousControl.capabilities.lensId &&
+                control.whiteBalanceMode == WhiteBalanceControlMode::ManualTempTint &&
+                previousControl.whiteBalanceMode == WhiteBalanceControlMode::ManualTempTint) {
+                control.manualWhiteBalanceEntryGains = previousControl.manualWhiteBalanceEntryGains;
+                control.hasManualWhiteBalanceEntryGains = previousControl.hasManualWhiteBalanceEntryGains;
+                control.manualWhiteBalanceEntryTempK = previousControl.manualWhiteBalanceEntryTempK;
+                control.manualWhiteBalanceEntryTint = previousControl.manualWhiteBalanceEntryTint;
+            }
             control.focusMode = previousControl.focusMode;
             control.requestedManualFocusNormalized = previousControl.requestedManualFocusNormalized;
-            diag("CAMERA_CONTROL_INTENT_RESTORED cameraId=" + route.cameraId +
-                 " exposureMode=" + std::to_string(static_cast<int>(control.exposureMode)) +
-                 " shutterNs=" + std::to_string(control.requestedExposureTimeNs) +
-                 " sensitivity=" + std::to_string(control.requestedSensitivity) +
-                 " wbMode=" + std::to_string(static_cast<int>(control.whiteBalanceMode)));
         }
         control.oisEnabled = oisEnabledPreference;
         control.faceDetectionEnabled = faceDetectionPreference;
-        control.requestedAntibandingMode = antibandingPreference;
+        control.requestedAntibandingMode = requestedAntibandingMode();
         control.autoMinFps = std::clamp(autoMinFpsPreference, 5, 30);
-        const auto fixedFpsSupported = [&] {
-            return std::any_of(control.capabilities.aeTargetFpsRanges.begin(),
-                               control.capabilities.aeTargetFpsRanges.end(), [&](const auto& range) {
-                                   return range[0] == recordingFpsPreference && range[1] == recordingFpsPreference;
-                               });
-        };
-        control.recordingFps = recordingFpsPreference > 0 && fixedFpsSupported() ? recordingFpsPreference : 0;
+        control.capabilities.frameRate = route.frameRate;
+        control.recordingFps = cameraCanTryVideoFps(control.capabilities, recordingFpsPreference,
+                                                   builtInMatch.profileId == "vivo_x200_ultra")
+                                   ? recordingFpsPreference : 0;
         cadencePolicy.setRecordingFps(control.recordingFps);
-        if (!sameCameraRestart) cadencePolicy.clearShutterAngle();
-        applyHeldShutterLocked();
+        restoreExposureLocked();
+        diag("CAMERA_CONTROL_INTENT_RESTORED cameraId=" + route.cameraId +
+             " side=" + (control.capabilities.frontFacing ? "front" : "rear") +
+             " capture=" + (cadencePolicy.videoMode() ? "video" : "photo") +
+             " exposureMode=" + std::to_string(static_cast<int>(control.exposureMode)) +
+             " shutterNs=" + std::to_string(control.requestedExposureTimeNs) +
+             " sensitivity=" + std::to_string(control.requestedSensitivity) +
+             " wbMode=" + std::to_string(static_cast<int>(control.whiteBalanceMode)));
         // Vendor full-size modes (vivo X300 Ultra 50 MP) crash the camera
         // provider on an AF region change (its focus search, in dim scenes) and
         // on a request without a target fps range (AE off). Continuous AF
@@ -1201,7 +1361,6 @@ struct NativeCameraController::Impl final : CameraEventSink {
         control.capabilities.keepTemplateEntries = workarounds.keepTemplateEntries;
         control.capabilities.faceAfSteering = !control.capabilities.tapAfHoldsUntilNextTap;
         control.capabilities.dngOnly = photoOutputDngOnly(route);
-        control.capabilities.frameRate = route.frameRate;
         control.capabilities.minimalRequestDefaults = route.requestDefaults == RequestDefaults::Minimal;
         if (workarounds.noTapFocus) {
             control.capabilities.tapAfSupported = false;
@@ -1360,6 +1519,17 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 lock.lock();
             }
         }
+        // The 14-bit readout did not start: run the lens on its own route instead. A camera that could not be
+        // opened at all says nothing about the readout, unless the full-size permission it needs was refused.
+        if (!sessionCreated && dcg14 && (opened || deviceSession.lastOpenGateRefused()) &&
+            dcg14Health.configureRejected(setupGeneration)) {
+            noteDcg14FailureLocked(opened ? "session_rejected" : "gate_refused");
+            rollbackCameraStartLocked(lock, "dcg14_session_rejected");
+            if (shutDown) return;
+            active = true;
+            startLocked(lock);
+            return;
+        }
         if (!sessionCreated) {
             // Some HALs reject RAW + YUV at configure time (observed: physical
             // RAW16 + YUV on a Xiaomi logical camera). Retry this route once
@@ -1380,7 +1550,24 @@ struct NativeCameraController::Impl final : CameraEventSink {
             rollbackCameraStartLocked(lock, "device_or_session");
             return;
         }
+        // Session keys are applied after the initial intent restore. Don't show
+        // a saved S lock while a forced sensor mode still needs ISO calibration.
+        if (deviceSession.sensorModeOverridden()) {
+            syncSensitivityCacheLocked();
+            applyAePriorityPreferenceLocked();
+            if (control.exposureMode == ExposureControlMode::ShutterPriority &&
+                !control.capabilities.shutterPrioritySupported) restoreExposureLocked();
+        }
         starting = false;
+        if (dcg14) {
+            dcg14Health.configured(deviceSession.generation(), monotonicMs(), viewfinderExposureNs);
+            // Session creation carries the preview cadence; the live request asks for the video rate.
+            if (cadencePolicy.videoMode()) {
+                control.videoMode = true;
+                control.videoPreviewFps = cadencePolicy.videoFps();
+                submitRepeatingLocked();
+            }
+        }
         if (selectRetryUntilMs != 0) {
             diag("CAMERA_NDK_SELECTION_RETRY_RECOVERED lens=" + lensId + " afterMs=" +
                  std::to_string(monotonicMs() - (selectRetryUntilMs - kSelectRetryBudgetMs)));
@@ -1437,6 +1624,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
 
     void teardownCameraResourcesLocked(std::unique_lock<std::mutex>& lock) {
+        saveCaptureControlsLocked();
         if (deviceSession.hasSession()) {
             diag("CAMERA_NDK_TEARDOWN_DEFERRED reason=session_not_retired");
             return;
@@ -1570,12 +1758,19 @@ struct NativeCameraController::Impl final : CameraEventSink {
     void cameraCaptureFailed(uint64_t callbackGeneration, int64_t frameNumber) override {
         // Set once at construction; the receiver checks the generation.
         if (callbacks.captureFailed) callbacks.captureFailed(callbackGeneration, frameNumber);
-        if (ladderGeneration.load(std::memory_order_acquire) != callbackGeneration) return;
+        const bool dcg14Waiting = dcg14AwaitingFrame.load(std::memory_order_acquire) == callbackGeneration;
+        if (!dcg14Waiting && ladderGeneration.load(std::memory_order_acquire) != callbackGeneration) return;
         bool restart = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (callbackGeneration != deviceSession.generation()) return;
-            restart = noteLadderOutcomeLocked(startLadder.captureFailed(callbackGeneration, frameNumber), "capture_failed");
+            if (dcg14Waiting && dcg14Health.captureFailed(callbackGeneration, frameNumber)) {
+                noteDcg14FailureLocked("capture_failed");
+                restart = true;
+            } else {
+                restart = noteLadderOutcomeLocked(startLadder.captureFailed(callbackGeneration, frameNumber),
+                                                  "capture_failed");
+            }
         }
         if (restart && callbacks.acquisitionFailed) callbacks.acquisitionFailed(callbackGeneration, 0);
     }
@@ -1616,6 +1811,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
             std::lock_guard<std::mutex> lock(mutex);
             if (generation != deviceSession.generation()) return;
             if (deviceError) failedDeviceGeneration = generation;
+            // A provider crash arrives as a disconnect, so both count.
+            if (active && dcg14Health.deviceFailed(generation, monotonicMs()))
+                noteDcg14FailureLocked(deviceError ? "device_error" : "device_lost");
             // The restart that follows (acquisitionFailed below) uses the new step.
             (void)noteLadderOutcomeLocked(startLadder.deviceFailed(generation), "device_error");
             fullSizeSequence.fail();
@@ -1688,6 +1886,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
         auto actions = results.process(requestCopy, result, control, deviceSession.cameraContext(),
                                        deviceSession.staticLevels(), deviceSession.captureStaticLevels(), deviceSession.hasCaptureStream(), deviceSession.sensorModeOverridden(),
                                        requests.latestSubmittedSerial());
+        if (rateProbe && actions.frame && !actions.frame->optimizedStillRequestId)
+            rateProbe->observe(actions.requestSerial, actions.frame->timestampNs);
         captureChanged.notify_all();
         if (!actions.frame) return;
         // The decision frame only fills the discarded companion: no viewfinder
@@ -1787,8 +1987,25 @@ struct NativeCameraController::Impl final : CameraEventSink {
             longExposureStartMs.store(-1, std::memory_order_relaxed);
             longExposureSubmitMs.store(-1, std::memory_order_relaxed);
         }
-        if (actions.fallbackToAuto) {
-            control.exposureMode = ExposureControlMode::Auto;
+        if (actions.rejectedHalPriority == control.exposureMode) {
+            const auto failedMode = control.exposureMode;
+            if (failedMode == ExposureControlMode::ShutterPriority &&
+                camera2_priority::canSolveExposure(control.capabilities, sensitivityCoordinateKnownLocked())) {
+                // Stop sending the rejected tag for this session, not the user's shutter lock.
+                halShutterPriority = false;
+                applyAePriorityPreferenceLocked();
+                diag("CAMERA_AE_PRIORITY_FALLBACK_TO_AUTO_ISO serial=" + std::to_string(actions.requestSerial));
+            } else {
+                control.exposureMode = ExposureControlMode::Auto;
+                diag("CAMERA_AE_PRIORITY_FALLBACK_TO_AUTO mode=" + std::to_string(static_cast<int>(failedMode)) +
+                     " serial=" + std::to_string(actions.requestSerial));
+            }
+            rawrcam::diagnostics::RuntimeTraceRecorder::instance().record(
+                rawrcam::diagnostics::RuntimeTraceStage::ExposureMode, actions.frame->timestampNs,
+                actions.frame->frameOrdinal, -1, actions.frame->exposureTimeNs, actions.frame->sensitivity,
+                0x80000000u | static_cast<std::uint32_t>(failedMode), static_cast<std::int64_t>(control.exposureMode),
+                std::atoi(control.capabilities.cameraId.c_str()));
+            waitingForPriority = false;
             submitRepeatingLocked();
         }
         if (actions.manualWbSeeded) {
@@ -1850,6 +2067,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
             snapshot.afState.reset();
         snapshot.videoMode = cadencePolicy.videoMode();
         snapshot.videoPreviewFps = cadencePolicy.videoFps();
+        // Open Gate and its aspect crops must use the same unpadded area as the preview.
+        if (snapshot.videoMode && snapshot.videoPreviewFps > 30 && deviceSession.cameraContext()) {
+            auto& caps = snapshot.capabilities;
+            const auto kept = video::contextKeptArea(caps.rawWidth, caps.rawHeight, *deviceSession.cameraContext(), true);
+            caps.keptWidth = kept.width;
+            caps.keptHeight = kept.height;
+        }
         if (const auto deferred = deferredCaptureExposureLocked()) {
             snapshot.deferredCaptureExposureNs = deferred->exposureTimeNs;
             const double ratio = results.sensitivityReportedPerRequest().value_or(1.0);
@@ -1930,12 +2154,17 @@ struct NativeCameraController::Impl final : CameraEventSink {
             }
         }
         control.exposureMode = mode;
+        if (!rawrAeEligibleLocked()) clearRawrAePairLocked();
         if (mode != ExposureControlMode::Auto) control.spotAeActive = false;
         if (mode == ExposureControlMode::Manual || mode == ExposureControlMode::ShutterPriority) {
             cadencePolicy.bindShutter(control.requestedExposureTimeNs, control.capabilities.exposureTimeMinNs,
                                       control.capabilities.exposureTimeMaxNs);
             applyHeldShutterLocked();
+        } else {
+            cadencePolicy.clearShutterAngle();
         }
+        waitingForPriority = false;
+        editCaptureIntentLocked().exposure.selectMode(control, cadencePolicy);
         const char* modeName = mode == ExposureControlMode::Manual            ? "M"
                                : mode == ExposureControlMode::ShutterPriority ? "S"
                                : mode == ExposureControlMode::IsoPriority     ? "I"
@@ -1949,6 +2178,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         cadencePolicy.clearShutterAngle();
         control.requestedExposureTimeNs = cadencePolicy.heldExposure(value, control.capabilities.exposureTimeMinNs,
                                                                      control.capabilities.exposureTimeMaxNs);
+        editCaptureIntentLocked().exposure.rememberShutter(control, cadencePolicy);
         diag("CAMERA_CONTROL_REQUEST shutterNs=" + std::to_string(control.requestedExposureTimeNs));
         submitRepeatingLocked();
     }
@@ -1957,12 +2187,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (control.capabilities.sensitivityMax > 0)
             control.requestedSensitivity =
                 std::clamp(value, control.capabilities.sensitivityMin, control.capabilities.sensitivityMax);
+        editCaptureIntentLocked().exposure.iso = control.requestedSensitivity;
         diag("CAMERA_CONTROL_REQUEST sensitivity=" + std::to_string(control.requestedSensitivity));
         submitRepeatingLocked();
     }
     void setEvSteps(int32_t value) {
         std::lock_guard<std::mutex> lock(mutex);
         control.requestedEvSteps = std::clamp(value, control.capabilities.evMinSteps, control.capabilities.evMaxSteps);
+        editCaptureIntentLocked().exposure.ev = control.requestedEvSteps * static_cast<double>(evStepEvLocked());
         diag("CAMERA_CONTROL_REQUEST evSteps=" + std::to_string(control.requestedEvSteps));
         submitRepeatingLocked();
     }
@@ -1977,7 +2209,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const bool accepted = requestWhiteBalanceMode(control, mode, requestId);
         diag("CAMERA_CONTROL_REQUEST wbMode=" + std::to_string(static_cast<int>(mode)) +
              " accepted=" + (accepted ? "true" : "false"));
-        if (accepted) submitRepeatingLocked();
+        if (accepted) applyWhiteBalanceEditLocked();
         return accepted;
     }
     void setWhiteBalanceTempTint(int32_t temperatureK, int32_t tint, int32_t editedAxes, int64_t requestId) {
@@ -1986,16 +2218,17 @@ struct NativeCameraController::Impl final : CameraEventSink {
         diag("CAMERA_CONTROL_REQUEST wbTempK=" + std::to_string(control.requestedWhiteBalanceTemperatureK) +
              " wbTint=" + std::to_string(control.requestedWhiteBalanceTint) +
              " accepted=" + (accepted ? "true" : "false"));
-        if (accepted) submitRepeatingLocked();
+        if (accepted) applyWhiteBalanceEditLocked();
     }
-    bool pickWhiteBalance(float ratioR, float ratioB) {
+    bool pickWhiteBalance(float ratioR, float ratioB, uint64_t revision) {
         std::lock_guard<std::mutex> lock(mutex);
+        if (!active || starting || revision != whiteBalanceRevision) return false;
         const bool accepted = requestWhiteBalancePick(control, ratioR, ratioB);
         diag("CAMERA_CONTROL_REQUEST wbPick ratioR=" + std::to_string(ratioR) + " ratioB=" + std::to_string(ratioB) +
              " tempK=" + std::to_string(control.requestedWhiteBalanceTemperatureK) +
              " tint=" + std::to_string(control.requestedWhiteBalanceTint) +
              " accepted=" + (accepted ? "true" : "false"));
-        if (accepted) submitRepeatingLocked();
+        if (accepted) applyWhiteBalanceEditLocked();
         return accepted;
     }
     void setWhiteBalanceLockedValue(int32_t temperatureK, int32_t tint, int64_t requestId) {
@@ -2004,31 +2237,32 @@ struct NativeCameraController::Impl final : CameraEventSink {
         diag("CAMERA_CONTROL_REQUEST wbLocked tempK=" + std::to_string(control.requestedWhiteBalanceTemperatureK) +
              " tint=" + std::to_string(control.requestedWhiteBalanceTint) +
              " accepted=" + (accepted ? "true" : "false"));
-        if (accepted) submitRepeatingLocked();
+        if (accepted) applyWhiteBalanceEditLocked();
+    }
+    bool sensitivityCoordinateKnownLocked() const {
+        return results.sensitivityReportedPerRequest().has_value() || !deviceSession.sensorModeOverridden();
     }
     void applyAePriorityPreferenceLocked() {
-        // rawr AE solves S/I itself wherever the sensor takes manual exposure,
-        // once the request ISO coordinate is known (calibrated when keys apply).
-        const bool coordinateKnown =
-            results.sensitivityReportedPerRequest().has_value() || !deviceSession.sensorModeOverridden();
-        const bool rawrPriority =
-            rawrAeConfig.enabled && control.capabilities.manualExposureSupported && coordinateKnown;
-        control.capabilities.shutterPrioritySupported = (halShutterPriority || rawrPriority) && !aePriorityDisabledPreference;
-        control.capabilities.isoPrioritySupported = (halIsoPriority || rawrPriority) && !aePriorityDisabledPreference;
         control.capabilities.halShutterPrioritySupported = halShutterPriority && !aePriorityDisabledPreference;
         control.capabilities.halIsoPrioritySupported = halIsoPriority && !aePriorityDisabledPreference;
+        camera2_priority::updateSupport(control.capabilities, rawrAeConfig.enabled, sensitivityCoordinateKnownLocked(),
+                                        aePriorityDisabledPreference);
     }
     void setAePriorityDisabledValue(bool disabled) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         if (aePriorityDisabledPreference == disabled) return;
         aePriorityDisabledPreference = disabled;
         applyAePriorityPreferenceLocked();
         // A running S/I mode the HAL may no longer own drops to Auto, as on restore.
         const bool priorityMode = control.exposureMode == ExposureControlMode::ShutterPriority ||
                                   control.exposureMode == ExposureControlMode::IsoPriority;
-        if (disabled && priorityMode) control.exposureMode = ExposureControlMode::Auto;
+        if (disabled && priorityMode) {
+            control.exposureMode = ExposureControlMode::Auto;
+            if (!rawrAeEligibleLocked()) clearRawrAePairLocked();
+        }
         diag(std::string("CAMERA_AE_PRIORITY_PREFERENCE disabled=") + (disabled ? "true" : "false"));
         submitRepeatingLocked();
+        if (!disabled && !rawrAeConfig.enabled && !halShutterPriority) restartForSensitivityCalibrationLocked(lock);
     }
     void setFaceDetectionEnabledValue(bool enabled) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -2048,12 +2282,18 @@ struct NativeCameraController::Impl final : CameraEventSink {
         submitRepeatingLocked();
     }
 
+    // What a request carries: Camera2 AE, where it runs, does its own Auto.
+    [[nodiscard]] uint8_t requestedAntibandingMode() const {
+        return antibandingPreference == NativeCameraController::kAntibandingDetect50Hz
+                   ? uint8_t(ACAMERA_CONTROL_AE_ANTIBANDING_MODE_AUTO)
+                   : antibandingPreference;
+    }
     void setAntibandingModeValue(uint8_t mode) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (mode > 3) mode = ACAMERA_CONTROL_AE_ANTIBANDING_MODE_AUTO;
+        if (mode > NativeCameraController::kAntibandingDetect50Hz) mode = ACAMERA_CONTROL_AE_ANTIBANDING_MODE_AUTO;
         if (antibandingPreference == mode) return;
         antibandingPreference = mode;
-        control.requestedAntibandingMode = mode;
+        control.requestedAntibandingMode = requestedAntibandingMode();
         diag("CAMERA_ANTIBANDING_PREFERENCE mode=" + std::to_string(mode));
         submitRepeatingLocked();
     }
@@ -2085,15 +2325,19 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::unique_lock<std::mutex> lock(mutex);
         const auto sanitizedFps = fps > 0 ? fps : 30;
         if (cadencePolicy.videoMode() == video && cadencePolicy.videoFps() == sanitizedFps) return;
-        const bool enteringVideo = video && !cadencePolicy.videoMode();
+        const bool switchingMode = video != cadencePolicy.videoMode();
         cadencePolicy.setVideoMode(video, fps);
         control.videoMode = cadencePolicy.videoMode();
         control.videoPreviewFps = cadencePolicy.videoFps();
-        if (enteringVideo)
-            cadencePolicy.bindShutter(control.requestedExposureTimeNs, control.capabilities.exposureTimeMinNs,
-                                      control.capabilities.exposureTimeMaxNs);
         updatePreviewFloorLocked();
-        applyHeldShutterLocked();
+        if (switchingMode) {
+            restoreExposureLocked();
+            restoreWhiteBalanceLocked();
+        } else {
+            applyHeldShutterLocked();
+        }
+        // Photo and each frame rate can take a different 14-bit readout; the restart applies everything above.
+        if (updateDcg14Locked(lock, "video_mode")) return;
         submitRepeatingLocked();
         if (!video) restartForSensitivityCalibrationLocked(lock);
     }
@@ -2103,13 +2347,69 @@ struct NativeCameraController::Impl final : CameraEventSink {
                                                                  control.capabilities.exposureTimeMaxNs))
             return;
         applyHeldShutterLocked();
+        editCaptureIntentLocked().exposure.rememberShutter(control, cadencePolicy);
         diag("CAMERA_CONTROL_REQUEST shutterAngle=" + std::to_string(degrees) +
              " shutterNs=" + std::to_string(control.requestedExposureTimeNs));
         submitRepeatingLocked();
     }
+    bool nextVideoAttemptLocked() {
+        if (!control.unlistedVideoFps) return false;
+        if (control.useVideoRecordIntent) {
+            // Retain the previously verified preview-template route on firmware
+            // where the video intent prevents the fast readout.
+            control.useVideoRecordIntent = false;
+        } else {
+            // Then advertised ranges or manual duration.
+            control.unlistedVideoFps = 0;
+        }
+        return true;
+    }
+    bool confirmVideoFps(int fps) {
+        std::unique_lock<std::mutex> lock(mutex);
+        const auto generation = deviceSession.generation();
+        const auto current = [&] {
+            return active && deviceSession.generation() == generation && control.recordingFps == fps;
+        };
+        const auto measure = [&] {
+            rateProbe.emplace();
+            rateProbe->firstSerial = requests.latestSubmittedSerial();
+            // Vivo can take just over half a second to switch readout modes.
+            // Exit immediately on a confirmed lock or ten slow intervals.
+            captureChanged.wait_for(lock, std::chrono::milliseconds(control.unlistedVideoFps ? 1100 : 550), [&] {
+                return !current() || rateProbe->locked() || rateProbe->intervals >= 10;
+            });
+            const bool locked = current() && rateProbe->locked();
+            diag("CAMERA_RECORDING_" + std::to_string(fps) + " lens=" + control.capabilities.lensId +
+                 " hint=" + std::to_string(control.unlistedVideoFps) +
+                 " videoIntent=" + std::to_string(control.useVideoRecordIntent) +
+                 " rawrAe=" + std::to_string(control.rawrAeActive) +
+                 " exposureNs=" + std::to_string(control.appliedExposureTimeNs.value_or(0)) +
+                 " iso=" + std::to_string(control.appliedSensitivity.value_or(0)) +
+                 " intervals=" + std::to_string(rateProbe->intervals) +
+                 " lastIntervalNs=" + std::to_string(rateProbe->lastIntervalNs) +
+                 " locked=" + std::to_string(locked));
+            rateProbe.reset();
+            return locked;
+        };
+        if (measure()) return true;
+        // Preserve the duration-only route on firmware that accepts the hint
+        // but cannot sustain it. Never create a file without a measured lock.
+        while (current() && nextVideoAttemptLocked()) {
+            if (submitRepeatingLocked() && measure()) return true;
+        }
+        // The 14-bit readout did not hold the rate: the next press records on the lens's own route.
+        if (current() && dcg14Health.reject(generation)) {
+            noteDcg14FailureLocked("fps_not_reached");
+            dcg14RestartPending = true;
+        }
+        return false;
+    }
     bool setRecordingFpsValue(int fps) {
         std::lock_guard<std::mutex> lock(mutex);
         if (fps == 0) {
+            if (!recordingFpsPreference && !control.recordingFps) return true;
+            control.unlistedVideoFps = 0;
+            control.useVideoRecordIntent = false;
             recordingFpsPreference = 0;
             control.recordingFps = 0;
             cadencePolicy.setRecordingFps(0);
@@ -2118,9 +2418,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             if (deviceSession.session()) (void)submitRepeatingLocked();
             return true;
         }
-        if (fps < 1 || control.capabilities.exposureTimeMinNs > 1'000'000'000LL / fps ||
-            !std::any_of(control.capabilities.aeTargetFpsRanges.begin(), control.capabilities.aeTargetFpsRanges.end(),
-                         [fps](const auto& range) { return range[0] == fps && range[1] == fps; })) {
+        if (!cameraCanTryVideoFps(control.capabilities, fps, builtInMatch.profileId == "vivo_x200_ultra")) {
             diag("CAMERA_RECORDING_FPS_UNSUPPORTED fps=" + std::to_string(fps));
             return false;
         }
@@ -2130,10 +2428,20 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto previousExposure = control.requestedExposureTimeNs;
         recordingFpsPreference = fps;
         control.recordingFps = fps;
+        const int previousHint = control.unlistedVideoFps;
+        const bool previousIntent = control.useVideoRecordIntent;
+        control.unlistedVideoFps = cameraVideoHint(control.capabilities, fps, builtInMatch.profileId == "vivo_x200_ultra");
+        // The 14-bit session already runs its fast readout; the video template only exists to reach one.
+        control.useVideoRecordIntent = dcg14Key.empty() && cameraTryVideoRecordIntent(control);
         cadencePolicy.setRecordingFps(fps);
         applyHeldShutterLocked();
         diag("CAMERA_RECORDING_FPS fps=" + std::to_string(fps));
         if (submitRepeatingLocked()) return true;
+        while (nextVideoAttemptLocked()) {
+            if (submitRepeatingLocked()) return true;
+        }
+        control.unlistedVideoFps = previousHint;
+        control.useVideoRecordIntent = previousIntent;
         recordingFpsPreference = previous;
         control.recordingFps = previous;
         cadencePolicy = previousCadence;
@@ -2204,22 +2512,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
         }
     }
     bool rawrAeEligibleLocked() const {
-        const bool coordinateKnown =
-            results.sensitivityReportedPerRequest().has_value() || !deviceSession.sensorModeOverridden();
-        const bool rawrMode = control.exposureMode == ExposureControlMode::Auto ||
-                              control.exposureMode == ExposureControlMode::ShutterPriority ||
-                              control.exposureMode == ExposureControlMode::IsoPriority;
-        // Flash auto / on: the camera's own flash AE runs, so rawr AE steps aside.
-        const bool flashAe = control.flashMode == 1 || control.flashMode == 2;
-        return rawrAeConfig.enabled && rawrMode && !flashAe &&
-               control.capabilities.manualExposureSupported && control.capabilities.sensitivityMax > 0 &&
-               coordinateKnown &&
+        return camera2_priority::shouldSolveExposure(control, rawrAeConfig.enabled, sensitivityCoordinateKnownLocked()) &&
                deviceSession.request() && deviceSession.session();
     }
     void publishRawrAeContextLocked(bool engaged) {
         NativeCameraController::RawrAeContext c;
         c.engaged = engaged;
-        c.config = rawrAeConfig;
+        // Device AE's S fallback must not inherit hidden custom Rawr AE settings.
+        c.config = rawrAeConfig.enabled ? rawrAeConfig : RawrAeConfig{};
         c.mode = control.exposureMode == ExposureControlMode::ShutterPriority ? 1
                  : control.exposureMode == ExposureControlMode::IsoPriority   ? 2
                                                                               : 0;
@@ -2229,46 +2529,48 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const int32_t sensorIsoMin = std::max(1, caps.sensitivityMin);
         const int32_t sensorIsoMax = std::max(sensorIsoMin, caps.sensitivityMax);
         const auto& context = deviceSession.cameraContext();
-        // Extended ISO (lens profile opt-in) is the sensor's real gain by assertion.
-        const int32_t analog = caps.sensitivityMax > caps.advertisedSensitivityMax ? sensorIsoMax
-                               : context && context->maxAnalogSensitivity > 0
-                                   ? std::clamp(context->maxAnalogSensitivity, sensorIsoMin, sensorIsoMax)
-                                   : sensorIsoMax;
-        c.isoMin = rawrAeConfig.isoMin > 0 ? std::clamp(rawrAeConfig.isoMin, sensorIsoMin, sensorIsoMax) : sensorIsoMin;
-        c.isoMax = rawrAeConfig.isoMax > 0 ? std::clamp(rawrAeConfig.isoMax, c.isoMin, sensorIsoMax) : sensorIsoMax;
-        c.isoAnalogMax = std::clamp(analog, c.isoMin, c.isoMax);
+        const int32_t requestMax = rawrAeRequestIsoMax(caps, context ? context->maxAnalogSensitivity : 0);
+        c.isoMin = c.config.isoMin > 0 ? std::clamp(c.config.isoMin, sensorIsoMin, sensorIsoMax) : sensorIsoMin;
+        c.isoMax = c.config.isoMax > 0 ? std::clamp(c.config.isoMax, c.isoMin, sensorIsoMax) : sensorIsoMax;
+        c.isoAnalogMax = std::clamp(requestMax, c.isoMin, c.isoMax);
         c.shutterMinNs = std::max<int64_t>(1, caps.exposureTimeMinNs);
         // Video: never longer than the frame, starting from a 180 degree shutter.
         c.video = cadencePolicy.videoMode() || control.recordingFps > 0;
         const int videoFps = control.recordingFps > 0 ? control.recordingFps : cadencePolicy.videoFps();
         const int64_t framePeriodNs = c.video && videoFps > 0 ? 1'000'000'000LL / videoFps : 0;
+        const int64_t videoShutterMax = longestVideoExposureNs(framePeriodNs);
         int64_t sensorShutterMax = std::max(c.shutterMinNs, caps.exposureTimeMaxNs);
-        if (framePeriodNs > 0) sensorShutterMax = std::clamp(framePeriodNs, c.shutterMinNs, sensorShutterMax);
+        if (framePeriodNs > 0) sensorShutterMax = std::clamp(videoShutterMax, c.shutterMinNs, sensorShutterMax);
         // Longer S shutters run only on capture (ViewfinderExposure.h).
         sensorShutterMax = std::clamp(kViewfinderShutterMaxNs, c.shutterMinNs, sensorShutterMax);
         c.sensorShutterMaxNs = sensorShutterMax;
-        int64_t ceiling = rawrAeConfig.shutterMaxNs;
+        int64_t ceiling = c.config.shutterMaxNs;
         if (framePeriodNs > 0) {
-            ceiling = ceiling > 0 ? std::min(ceiling, framePeriodNs) : framePeriodNs;
+            ceiling = ceiling > 0 ? std::min(ceiling, videoShutterMax) : videoShutterMax;
         } else if (ceiling <= 0) {
             // Handheld ceiling (OIS keeps 1/15 s sharp). Auto Minimum FPS is the
             // camera AE's ceiling only; rawr AE's is Longest Shutter.
             ceiling = kLongFrameMaxNs;
         }
         c.shutterMaxNs = std::clamp(ceiling, c.shutterMinNs, sensorShutterMax);
-        const int64_t start = framePeriodNs > 0                ? framePeriodNs / 2
-                              : rawrAeConfig.shutterStartNs > 0 ? rawrAeConfig.shutterStartNs
-                                                                : 33'333'333;
+        const int64_t start = framePeriodNs > 0            ? framePeriodNs / 2
+                              : c.config.shutterStartNs > 0 ? c.config.shutterStartNs
+                                                            : 33'333'333;
         c.shutterStartNs = std::clamp<int64_t>(start, c.shutterMinNs, c.shutterMaxNs);
         const uint8_t banding = antibandingPreference;
-        const int32_t mains = banding == ACAMERA_CONTROL_AE_ANTIBANDING_MODE_50HZ   ? 1
+        c.flickerDetect = banding == NativeCameraController::kAntibandingDetect50Hz;
+        const int32_t mains = c.flickerDetect || banding == ACAMERA_CONTROL_AE_ANTIBANDING_MODE_50HZ ? 1
                               : banding == ACAMERA_CONTROL_AE_ANTIBANDING_MODE_60HZ ? 2
                               : banding == ACAMERA_CONTROL_AE_ANTIBANDING_MODE_AUTO
                                   ? lastSceneFlicker.load(std::memory_order_relaxed)
                                   : 0;
         c.flickerPeriodNs = mains == 1 ? 10'000'000 : mains == 2 ? 8'333'333 : 0;
         c.userEv = float(std::clamp(control.requestedEvSteps, caps.evMinSteps, caps.evMaxSteps)) * evStepEvLocked();
-        c.reportedPerRequest = results.sensitivityReportedPerRequest().value_or(0.0);
+        // A first manual request can already be above the advertised range. On
+        // ordinary sensors use the reported ISO to detect a clamp even before
+        // an in-range request has calibrated the ratio.
+        c.reportedPerRequest = results.sensitivityReportedPerRequest().value_or(
+            caps.hasExtendedIso() && !deviceSession.sensorModeOverridden() ? 1.0 : 0.0);
         c.manualActive = control.exposureMode == ExposureControlMode::Manual;
         c.manualExposureNs = control.requestedExposureTimeNs;
         c.manualIso = control.requestedSensitivity;
@@ -2283,6 +2585,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
     void applyRawrAeLocked() {
         // rawr S/I appear once the session's ISO coordinate is known.
         applyAePriorityPreferenceLocked();
+        if (waitingForPriority && captureIntentLocked().exposure.supported(control.capabilities)) {
+            restoreExposureLocked();
+            if (deviceSession.request() && deviceSession.session()) submitRepeatingLocked();
+        }
         control.videoMode = cadencePolicy.videoMode();
         control.videoPreviewFps = cadencePolicy.videoFps();
         const bool eligible = rawrAeEligibleLocked();
@@ -2313,10 +2619,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::unique_lock<std::mutex> lock(mutex);
         const bool toggled = rawrAeConfig.enabled != config.enabled;
         rawrAeConfig = config;
-        if (!config.enabled) rawrAePending.store(0, std::memory_order_relaxed);
         if (toggled) {
             diag(std::string("CAMERA_RAWR_AE_PREFERENCE enabled=") + (config.enabled ? "true" : "false"));
-            // rawr owns S/I on cameras without HAL priority: the UI's modes change.
+            // Device AE still has S on a manual sensor, but I needs native support.
             applyAePriorityPreferenceLocked();
             const bool priorityMode = control.exposureMode == ExposureControlMode::ShutterPriority ||
                                       control.exposureMode == ExposureControlMode::IsoPriority;
@@ -2332,6 +2637,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
     void tickControls(int64_t nowMs) {
         std::unique_lock<std::mutex> lock(mutex);
+        if (saveCaptureControlsAtMs && nowMs >= saveCaptureControlsAtMs) saveCaptureControlsLocked();
         if (selectRetryNextMs != 0 && nowMs >= selectRetryNextMs) {
             selectRetryNextMs = 0;
             if (active && !shutDown && !starting && !deviceSession.hasDevice())
@@ -2347,6 +2653,25 @@ struct NativeCameraController::Impl final : CameraEventSink {
             if (callbacks.acquisitionFailed) callbacks.acquisitionFailed(watched, 0);
             return;
         }
+        if (const auto running = dcg14Generation.load(std::memory_order_acquire);
+            running != 0 && running == deviceSession.generation()) {
+            const char* failure = dcg14Health.tick(running, nowMs) ? "no_first_frame" : nullptr;
+            const bool known = dcg14Health.depthConfirmed(running);
+            if (const auto sample = dcg14Sample.exchange(0, std::memory_order_acq_rel);
+                !failure && !known && sample >> 16 == running) {
+                const auto maximum = static_cast<uint16_t>(sample & 0xffff);
+                if (dcg14Health.sampled(running, maximum)) failure = "ten_bit_frames";
+                else if (dcg14Health.depthConfirmed(running))
+                    diag("CAMERA_DCG14_CONFIRMED readout=" + dcg14Key + " sampledMaximum=" + std::to_string(maximum));
+            }
+            if (failure) {
+                noteDcg14FailureLocked(failure);
+                lock.unlock();
+                if (callbacks.acquisitionFailed) callbacks.acquisitionFailed(running, 0);
+                return;
+            }
+        }
+        if (dcg14RestartPending && updateDcg14Locked(lock, "pending")) return;
         if (fullSizeSequence.failed()) return;
         if (fullSizeRestoreInProgress) return;
         // A shot that announced more stills but sent none for a while gets its viewfinder back.
@@ -2467,6 +2792,11 @@ void NativeCameraController::framePaired(uint64_t generation) {
         impl_->startLadder.firstFrame(generation);
         impl_->syncLadderStoreLocked();
     }
+    if (uint64_t awaited = generation;
+        generation != 0 && impl_->dcg14AwaitingFrame.compare_exchange_strong(awaited, 0, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->dcg14Health.firstFrame(generation, Impl::monotonicMs());
+    }
     uint64_t expected = generation;
     if (generation == 0 || impl_->companionDetachGeneration.load(std::memory_order_acquire) != generation ||
         !impl_->companionDetachGeneration.compare_exchange_strong(expected, 0, std::memory_order_acq_rel))
@@ -2539,6 +2869,12 @@ void NativeCameraController::setStartLadderStore(const std::string& path) {
     impl_->ladderStorePath = path;
     impl_->loadLadderStoreLocked();
 }
+void NativeCameraController::setCaptureControlStore(const std::string& path) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->captureControlStorePath = path;
+    std::ifstream in(path);
+    if (in && !impl_->captureControlMemory.read(in)) impl_->diag("CAMERA_CONTROL_STORE_INVALID");
+}
 void NativeCameraController::setExposureCompensationSteps(int32_t value) { impl_->setEvSteps(value); }
 void NativeCameraController::setRawrAeConfig(const RawrAeConfig& config) { impl_->setRawrAeConfigValue(config); }
 NativeCameraController::RawrAeContext NativeCameraController::rawrAeContext() const {
@@ -2563,6 +2899,11 @@ void NativeCameraController::observePreviewBlackFloor(const metadata::FrameMetad
         "floor=" + (floor ? four(*floor) : std::string("none")) + " black=" + four(frame.blackLevelPhysicalRggb) +
             " white=" + white);
 }
+void NativeCameraController::observeRawMaximum(uint64_t generation, uint16_t maximum) {
+    if (generation != 0 && impl_->dcg14Generation.load(std::memory_order_acquire) == generation)
+        impl_->dcg14Sample.store(generation << 16 | maximum, std::memory_order_release);
+}
+void NativeCameraController::setDcg14Enabled(bool enabled) { impl_->setDcg14EnabledValue(enabled); }
 void NativeCameraController::setRawrAeRequest(int64_t exposureTimeNs, int32_t sensitivity) {
     if (exposureTimeNs <= 0 || exposureTimeNs >= (int64_t(1) << 40) || sensitivity <= 0 || sensitivity > 0xFFFFFF)
         return;
@@ -2575,8 +2916,12 @@ void NativeCameraController::setWhiteBalanceTempTint(int32_t temperatureK, int32
                                                      int64_t requestId) {
     impl_->setWhiteBalanceTempTint(temperatureK, tint, editedAxes, requestId);
 }
-bool NativeCameraController::pickWhiteBalance(float ratioR, float ratioB) {
-    return impl_->pickWhiteBalance(ratioR, ratioB);
+uint64_t NativeCameraController::whiteBalanceRevision() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->whiteBalanceRevision;
+}
+bool NativeCameraController::pickWhiteBalance(float ratioR, float ratioB, uint64_t revision) {
+    return impl_->pickWhiteBalance(ratioR, ratioB, revision);
 }
 void NativeCameraController::setWhiteBalanceLocked(int32_t temperatureK, int32_t tint, int64_t requestId) {
     impl_->setWhiteBalanceLockedValue(temperatureK, tint, requestId);
@@ -2594,7 +2939,11 @@ bool NativeCameraController::setRecordingFps(int fps) {
     // repeating request is accepted. Retry a bounded number of times without
     // holding the camera mutex; unsupported FPS still returns false.
     for (int attempt = 0; attempt < (fps > 0 ? 8 : 1); ++attempt) {
-        if (impl_->setRecordingFpsValue(fps)) return true;
+        if (impl_->setRecordingFpsValue(fps)) {
+            if (fps <= 30 || impl_->confirmVideoFps(fps)) return true;
+            impl_->setRecordingFpsValue(0);
+            return false;
+        }
         if (fps > 0 && attempt < 7) std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
     return false;

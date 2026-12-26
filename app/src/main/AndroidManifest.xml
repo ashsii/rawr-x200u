@@ -56,6 +56,18 @@
                 <data android:scheme="file" android:mimeType="image/x-dng" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".CameraButtonService"
+            android:exported="true"
+            android:label="@string/camera_button_service"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/camera_button_service" />
+        </service>
         <service android:name=".renderer.library.DngConvertService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" />
         <service android:name=".renderer.RendererService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" />
         <service

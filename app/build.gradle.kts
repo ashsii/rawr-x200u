@@ -1,3 +1,4 @@
+import com.android.build.api.variant.ResValue
 import java.util.Properties
 
 plugins {
@@ -6,12 +7,16 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Increment once per fork release, not when rebuilding the same version.
+val forkRevision = 19
+val forkVersionName = "0.5.2.$forkRevision"
+
 // Identify the checked-out source in both CI and local debug builds.
 val debugCommit = providers.exec {
     workingDir(rootProject.projectDir)
     commandLine("git", "rev-parse", "--short=8", "HEAD")
 }.standardOutput.asText.map { it.trim() }
-val debugVersionName = debugCommit.map { "debug-$it" }
+val debugVersionName = debugCommit.map { "$forkVersionName-debug-$it" }
 
 // The native asset is the canonical input; package it without a second tracked copy.
 abstract class FilmAssetsTask : DefaultTask() {
@@ -406,6 +411,11 @@ androidComponents {
         variant.outputs.forEach { it.versionName.set(debugVersionName) }
     }
     onVariants { variant ->
+        // The renderer shortcut must target this install, including its build-type suffix.
+        variant.resValues.put(
+            variant.makeResValueKey("string", "shortcut_target_package"),
+            variant.applicationId.map { ResValue(it) }
+        )
         variant.sources.assets?.addGeneratedSourceDirectory(filmAssets, FilmAssetsTask::outputDirectory)
         variant.sources.java?.addGeneratedSourceDirectory(settingsSearchIndex, SettingsSearchIndexTask::outputDirectory)
         variant.sources.assets?.addGeneratedSourceDirectory(i18nTemplate, I18nTemplateTask::outputDirectory)
@@ -418,13 +428,13 @@ android {
     buildToolsVersion = "36.0.0"
 
     defaultConfig {
-        applicationId = "com.rawr.camera"
+        applicationId = "com.ashsii.rawr"
         minSdk = 33
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
         targetSdk = 36
-        versionCode = 29
-        versionName = "0.5.2"
+        versionCode = 29 + forkRevision
+        versionName = forkVersionName
     }
 
     ndkVersion = "29.0.14206865"

@@ -129,6 +129,9 @@ void CameraControlSurface::setAePriorityDisabled(bool disabled) {
 void CameraControlSurface::setFaceDetectionEnabled(bool enabled) {
     if (cameraController_) cameraController_->setFaceDetectionEnabled(enabled);
 }
+void CameraControlSurface::setDcg14Enabled(bool enabled) {
+    if (cameraController_) cameraController_->setDcg14Enabled(enabled);
+}
 void CameraControlSurface::setVideoMode(bool video, int fps) {
     if (cameraController_) cameraController_->setVideoMode(video, fps);
 }

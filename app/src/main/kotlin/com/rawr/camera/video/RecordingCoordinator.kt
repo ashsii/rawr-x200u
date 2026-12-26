@@ -42,7 +42,8 @@ class RecordingCoordinator(
     private val admitGps: () -> CaptureGps?,
     private val onSaved: suspend (VideoRecording) -> Unit = {},
     dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val prepareScreenFlash: suspend () -> Unit = {}
 ) {
     /** Created before the microphone prompt; a cancelled ticket can never start or be rebound. */
     class PermissionTicket internal constructor(internal val runId: Long) {
@@ -129,8 +130,9 @@ class RecordingCoordinator(
         mutableState.value = RecordingState(RecordingPhase.Starting, "Starting…")
         startJob = scope.launch {
             try {
-                // Only a microphone-permission continuation waits, and only for its access check.
+                // A screen-lit recording waits for the display before the recorder accepts frames.
                 val gpsAllowed = !request.permissionOrigin || validateAccess()
+                if (requestedMode == CaptureMode.Video) prepareScreenFlash()
                 val capture = controller.state.value
                 if (closing || foregroundToken() !== request.token || capture.captureMode != requestedMode ||
                     capture.selfTimerRunId != request.runId) {

@@ -1,13 +1,43 @@
 package com.rawr.camera.settings.architecture
 
+import com.rawr.camera.architecture.CaptureReducer
+import com.rawr.camera.architecture.CycleVideoFps
+import com.rawr.camera.architecture.SetScreenFlash
+import com.rawr.camera.fixtures.CaptureFixtures
+import com.rawr.camera.model.CaptureMode
+import com.rawr.camera.model.CaptureUiState
 import com.rawr.camera.model.ToneParameter
 import com.rawr.camera.model.withToneParameter
 import com.rawr.camera.model.RenderProfileSelection
 import com.rawr.camera.settings.model.*
+import com.rawr.camera.video.VideoAspect
+import com.rawr.camera.video.VideoResolutionMode
 import kotlin.test.*
 
 class SettingsEditsTest {
     private val defaults = SettingsCatalog.initialState().values
+
+    @Test fun flashChoicesAreIndependentAcrossFacingAndMode() {
+        val initial = CaptureUiState(CaptureFixtures.baseline(), frontFacing = true)
+        val photo = CaptureReducer.reduce(initial, SetScreenFlash(true))
+        assertTrue(photo.screenFlashEnabled)
+        val video = photo.copy(captureMode = CaptureMode.Video)
+        assertFalse(video.screenFlashEnabled)
+        val both = CaptureReducer.reduce(video, SetScreenFlash(true))
+        assertTrue(both.screenFlashEnabled)
+        val videoOnly = CaptureReducer.reduce(both.copy(captureMode = CaptureMode.Photo), SetScreenFlash(false))
+        val saved = defaults.copy(flashMode = FlashMode.Auto, videoTorch = true)
+            .withCapturePreferenceChanges(initial, videoOnly)
+        val restored = CaptureReducer.reduce(initial, saved.capturePreferences())
+        assertFalse(restored.screenFlashEnabled)
+        assertTrue(restored.copy(captureMode = CaptureMode.Video).screenFlashEnabled)
+        assertEquals(0, restored.hardwareFlashMode)
+        assertEquals(0, restored.copy(captureMode = CaptureMode.Video).hardwareFlashMode)
+        val rear = restored.copy(frontFacing = false)
+        assertEquals(FlashMode.Auto.ordinal, rear.hardwareFlashMode)
+        assertEquals(3, rear.copy(captureMode = CaptureMode.Video).hardwareFlashMode)
+        assertFalse(rear.copy(captureMode = CaptureMode.Video).screenFlashEnabled)
+    }
 
     @Test fun toneEditsOnlyAffectTheSelectedRenderProfile() {
         val profile = ImportedLutProfile("lut", "LUT", emptyList())
@@ -54,6 +84,48 @@ class SettingsEditsTest {
         assertFalse(edited.jpegEnabled)
         assertTrue(edited.filmSimEnabled)
         assertEquals(24, edited.videoFps)
+    }
+
+    @Test fun cycledRatesRoundTripWithEveryVideoFraming() {
+        val initial = CaptureUiState(CaptureFixtures.baseline())
+        for (resolution in VideoResolutionMode.entries) for (aspect in VideoAspect.entries) {
+            val selected = initial.copy(captureMode = CaptureMode.Video, videoResolution = resolution, videoAspect = aspect)
+            var cycled = selected
+            for (fps in listOf(60, 24)) {
+                cycled = CaptureReducer.reduce(cycled, CycleVideoFps)
+                val saved = defaults.withCapturePreferenceChanges(initial, cycled)
+                val restored = CaptureReducer.reduce(initial, saved.capturePreferences())
+                assertEquals(fps, restored.videoFps)
+                assertEquals(resolution, restored.videoResolution)
+                assertEquals(aspect, restored.videoAspect)
+            }
+        }
+        assertEquals(30, defaults.copy(videoFps = 120).capturePreferences().videoFps)
+    }
+
+    @Test fun aSavedRateOf48ContinuesAt60() {
+        val saved = defaults.copy(videoFps = 48, videoFrontFps = 48).capturePreferences()
+        assertEquals(60, saved.videoFps)
+        assertEquals(60, saved.videoFrontFps)
+        val state = CaptureReducer.reduce(CaptureUiState(CaptureFixtures.baseline(), captureMode = CaptureMode.Video), saved)
+        assertEquals(24, CaptureReducer.reduce(state, CycleVideoFps).videoFps)
+    }
+
+    @Test fun ratesAreSharedWithinEachFacingAndSurviveRestore() {
+        val initial = CaptureUiState(CaptureFixtures.baseline(), captureMode = CaptureMode.Video)
+        val rear = initial.copy(selectedLensId = "14", videoRearFps = 60)
+        val saved = defaults.withCapturePreferenceChanges(initial, rear)
+        val selfie = rear.copy(selectedLensId = "SELF", frontFacing = true)
+        assertEquals(30, selfie.videoFps)
+        assertEquals(saved, saved.withCapturePreferenceChanges(rear, selfie))
+        val changed = CaptureReducer.reduce(CaptureReducer.reduce(selfie, CycleVideoFps), CycleVideoFps)
+        val both = saved.withCapturePreferenceChanges(selfie, changed)
+        val restored = CaptureReducer.reduce(initial.copy(frontFacing = true), both.capturePreferences())
+        assertEquals(24, restored.videoFps)
+        for (lens in listOf("14", "35", "85")) {
+            assertEquals(60, restored.copy(selectedLensId = lens, frontFacing = false).videoFps)
+        }
+        assertEquals(30, defaults.copy(videoFrontFps = 120).capturePreferences().videoFrontFps)
     }
 
     @Test fun toneOnlyEditsDoNotTriggerACapturePreferenceRestore() {

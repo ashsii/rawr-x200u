@@ -102,17 +102,12 @@ void publishWhiteBalanceEstimate(CameraControlState& snapshot) {
 
 bool requestWhiteBalanceMode(CameraControlState& state, WhiteBalanceControlMode mode, int64_t requestId) {
     state.whiteBalanceRequestId = std::max(state.whiteBalanceRequestId, requestId);
-    if (mode == WhiteBalanceControlMode::ManualTempTint) {
-        if (!state.capabilities.manualGainsSupported) return false;
-        if (state.whiteBalanceMode != mode) {
-            if (const auto estimate = captureEntry(state)) {
-                state.requestedWhiteBalanceTemperatureK = estimate->temperatureK;
-                state.requestedWhiteBalanceTint = estimate->tint;
-            }
+    if (!whiteBalanceModeSupported(state.capabilities, mode)) return false;
+    if (mode == WhiteBalanceControlMode::ManualTempTint && state.whiteBalanceMode != mode) {
+        if (const auto estimate = captureEntry(state)) {
+            state.requestedWhiteBalanceTemperatureK = estimate->temperatureK;
+            state.requestedWhiteBalanceTint = estimate->tint;
         }
-    } else if (mode != WhiteBalanceControlMode::Auto) {
-        const auto& modes = state.capabilities.supportedAwbModes;
-        if (std::find(modes.begin(), modes.end(), static_cast<uint8_t>(mode)) == modes.end()) return false;
     }
     state.whiteBalanceMode = mode;
     return true;

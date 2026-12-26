@@ -245,7 +245,8 @@ bool MultiframeCaptureCoordinator::appendRextureLongFrame(FrozenBurst frame, std
     }
 }
 
-uint32_t MultiframeCaptureCoordinator::prepareExperimentalMultiframeOnShutter(uint32_t maxFrames) noexcept {
+uint32_t MultiframeCaptureCoordinator::prepareExperimentalMultiframeOnShutter(uint32_t maxFrames,
+                                                                             uint64_t litSinceNs) noexcept {
     auto& trace = rawrcam::diagnostics::RuntimeTraceRecorder::instance();
     if (!experimentalMultiframeEnabled_ || !multiframeFrameRing_ || pendingMultiframeCapture_) {
         trace.record(rawrcam::diagnostics::RuntimeTraceStage::MultiframeTrigger, 0, 0, -1, 0, 0, 1u, 0);
@@ -259,7 +260,7 @@ uint32_t MultiframeCaptureCoordinator::prepareExperimentalMultiframeOnShutter(ui
         return 0u;
     }
     try {
-        auto frozen = multiframeFrameRing_->freeze(maxFrames);
+        auto frozen = multiframeFrameRing_->freeze(maxFrames, litSinceNs);
         trace.record(rawrcam::diagnostics::RuntimeTraceStage::MultiframeSnapshot, 0, 0, -1, 0, 0,
                      static_cast<uint32_t>(frozen ? frozen->refs.size() : 0),
                      static_cast<int64_t>(multiframeFrameRing_->usedBytes()));

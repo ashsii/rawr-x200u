@@ -11,7 +11,7 @@ import kotlinx.coroutines.sync.withLock
 internal class StillCaptureDispatchQueue(
     scope: CoroutineScope,
     private val onQueued: (CaptureOutputFormat) -> Unit,
-    private val capture: (CaptureOutputFormat) -> Unit,
+    private val capture: suspend (CaptureOutputFormat) -> Unit,
     private val onRejected: (CaptureOutputFormat, RuntimeException?) -> Unit
 ) {
     private val requests = Channel<CaptureOutputFormat>(Channel.UNLIMITED)

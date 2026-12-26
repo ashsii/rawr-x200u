@@ -29,6 +29,7 @@ import com.rawr.camera.model.*
 import com.rawr.camera.ui.CaptureDimens
 import com.rawr.camera.ui.CapturePreview
 import com.rawr.camera.ui.CaptureTestTags
+import com.rawr.camera.ui.LocalScreenFlash
 import com.rawr.camera.ui.LocalCaptureHaptics
 import com.rawr.camera.ui.controls.RulerPanel
 import com.rawr.camera.ui.controls.DragGrip
@@ -78,6 +79,10 @@ internal fun CaptureViewfinder(
         contentAlignment = Alignment.Center
     ) {
         preview.content(Modifier.matchParentSize())
+        if (LocalScreenFlash.current) {
+            Box(Modifier.matchParentSize().testTag(CaptureTestTags.SCREEN_FLASH)
+                .background(Color.White.copy(alpha = .58f)))
+        }
         if (!preview.nativeContent) {
             MonitoringOverlay(state.armedOverlays, state.falseColorManual, Modifier.matchParentSize())
         }
@@ -219,7 +224,9 @@ internal fun CaptureViewfinder(
                 }
             }
         }
-        if (state.captureFlash) Box(Modifier.matchParentSize().background(Color.White.copy(alpha = .12f)))
+        if (state.captureFlash && !state.screenFlashEnabled) {
+            Box(Modifier.matchParentSize().background(Color.White.copy(alpha = .12f)))
+        }
         Box(controlFrameModifier.zIndex(3f)) {
             if (state.capabilities.lensUnavailable) {
                 LensUnavailableNotice(state.orientation, Modifier.align(Alignment.Center))

@@ -31,12 +31,12 @@ internal class NativeCaptureSnapshotPresentation {
         if (!matchesCaptureMode(current, snapshot)) return null
         val nextContext = CapabilityContext.from(snapshot, videoFps)
         val contextChanged = context != nextContext
-        val videoFpsChanged = context?.videoFps != videoFps
         if (contextChanged) {
             exposureProjection = NativeCapabilityProjection.project(snapshot, videoFps)
             context = nextContext
         }
-        return PreparedCaptureSnapshot(snapshot, exposureProjection ?: return null, contextChanged || current.capabilities !== exposureProjection?.capabilities, videoFpsChanged)
+        val projection = exposureProjection ?: return null
+        return PreparedCaptureSnapshot(snapshot, projection, contextChanged || current.capabilities !== projection.capabilities)
     }
 
     // Cache only capability facts, so per-frame telemetry never rebuilds grids.
@@ -83,17 +83,16 @@ internal class NativeCaptureSnapshotPresentation {
 internal class PreparedCaptureSnapshot(
     private val snapshot: NativeCameraUiSnapshot,
     private val projection: NativeExposureProjection,
-    val contextChanged: Boolean,
-    private val videoFpsChanged: Boolean
+    val contextChanged: Boolean
 ) {
     fun project(current: CaptureUiState, latestFocusRequestId: Long, latestWhiteBalanceRequestId: Long): CaptureUiState {
         // A mode/FPS gesture may arrive between preparation and CAS retry.
         if (!matchesCaptureMode(current, snapshot)) return current
         val reconciled = if (contextChanged) {
             CaptureTransitions.cancelSelfTimerRun(CaptureTransitions.applyCameraCapabilities(current, projection.capabilities))
-                .copy(selectedLensId = snapshot.lensId)
+                .copy(selectedLensId = snapshot.lensId, frontFacing = snapshot.frontFacing)
         } else current
-        val exposure = NativeExposurePresentation.project(reconciled, snapshot, projection, videoFpsChanged)
+        val exposure = NativeExposurePresentation.project(reconciled, snapshot, projection, contextChanged)
         val whiteBalance = NativeWhiteBalancePresentation.project(exposure, snapshot, latestWhiteBalanceRequestId)
         return whiteBalance.copy(
             focus = NativeFocusPresentation.project(

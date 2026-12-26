@@ -155,6 +155,9 @@ std::string SessionEngine::faceDetectionsDisplaySnapshot() {
     return s.str();
 }
 void SessionEngine::pickWhiteBalanceDisplay(float x, float y) {
+    const auto* controller = cameraControls_.controller();
+    if (!controller) return;
+    const auto revision = controller->whiteBalanceRevision();
     std::optional<rawrcam::geometry::NormalizedPoint> point;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -171,6 +174,7 @@ void SessionEngine::pickWhiteBalanceDisplay(float x, float y) {
     if (!point) return;
     std::lock_guard<std::mutex> lock(wbPickMutex_);
     wbPickPending_ = true;
+    wbPickRevision_ = revision;
     wbPickX_ = point->x;
     wbPickY_ = point->y;
     wbPickFramesLeft_ = 30;  // ~1 s of metered frames to find enough unclipped samples

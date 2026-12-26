@@ -138,7 +138,8 @@ class NativePreviewEngine {
 
 
 
-    external fun prepareExperimentalMultiframe(handle: Long, maxFrames: Int, rextureLongFrame: Boolean, quadMerge: Boolean): Int
+    external fun prepareExperimentalMultiframe(handle: Long, maxFrames: Int, rextureLongFrame: Boolean,
+                                               quadMerge: Boolean, litSinceNs: Long): Int
 
     /** Flash: 0 off, 1 auto, 2 on, 3 torch. */
     external fun setFlashMode(handle: Long, mode: Int)

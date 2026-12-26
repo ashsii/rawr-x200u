@@ -23,6 +23,8 @@ class FrameLifecyclePort {
     virtual void postDiagnostic(const std::string& line) = 0;
     virtual void observePreviewBlackFloor(const metadata::FrameMetadataSnapshot& frame,
                                            const std::optional<std::array<float, 4>>& floor) = 0;
+    // Highest sampled code of a frame whose session forces a 14-bit readout.
+    virtual void observeRawMaximum(uint64_t generation, uint16_t maximum) = 0;
     virtual void postAudit(const std::string& line) = 0;
     virtual void notifySwapchainOutOfDate() = 0;
     virtual void finalizeDetachedStill() = 0;

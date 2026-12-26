@@ -1,10 +1,8 @@
 #include "camera/CameraResultProcessor.h"
 
-#include <cstdlib>
 #include <utility>
 
 #include "camera/CameraResultReader.h"
-#include "diagnostics/logging/RuntimeTraceRecorder.h"
 #include "metadata/CameraMetadataReader.h"
 #include "metadata/MetadataDiagnostics.h"
 
@@ -30,6 +28,7 @@ CameraResultActions CameraResultProcessor::process(const CameraRequest* requestC
     CameraResultActions actions{};
     const auto requestObservation = readCameraRequestObservation(requestCopy);
     const auto* provenance = requestObservation.provenance ? &*requestObservation.provenance : nullptr;
+    if (provenance) actions.requestSerial = provenance->requestSerial;
 
     std::string error;
     // Colour from the last valid frame of this camera context when the result has none.
@@ -79,18 +78,7 @@ CameraResultActions CameraResultProcessor::process(const CameraRequest* requestC
                              control.whiteBalanceMode == WhiteBalanceControlMode::ManualTempTint;
     if (audit) {
         if (audit->shouldLog) diag(describeCameraPriorityAudit(*audit));
-        if (audit->fallbackToAuto) {
-            const auto failedMode = control.exposureMode;
-            diag("CAMERA_AE_PRIORITY_FALLBACK_TO_AUTO mode=" + std::to_string(static_cast<int>(failedMode)) +
-                 " serial=" + std::to_string(provenance->requestSerial) +
-                 " reason=" + (audit->priorityMismatch ? std::string("priority,") : std::string()) +
-                 (audit->ownedAxisMismatch ? std::string("owned_axis,") : std::string()));
-            actions.fallbackToAuto = true;
-            rawrcam::diagnostics::RuntimeTraceRecorder::instance().record(
-                rawrcam::diagnostics::RuntimeTraceStage::ExposureMode, frame->timestampNs, frame->frameOrdinal, -1,
-                frame->exposureTimeNs, frame->sensitivity, 0x80000000u | static_cast<std::uint32_t>(failedMode),
-                static_cast<std::int64_t>(ExposureControlMode::Auto), std::atoi(control.capabilities.cameraId.c_str()));
-        }
+        if (audit->fallbackToAuto) actions.rejectedHalPriority = audit->request.exposureMode;
     }
     if (metadataLogCount_ < 3) {
         diag(metadata::describe(*frame));

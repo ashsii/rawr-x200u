@@ -24,7 +24,7 @@ interface LensHardware {
 
     suspend fun keys(cameraId: String, physicalCameraId: String): CameraKeyCatalog
 
-    /** True when any camera advertises a Camera2 shutter/ISO priority mode (API 36+). */
+    /** True if any camera can use native priority or app-metered shutter priority. */
     suspend fun aePrioritySupported(): Boolean
 
     /** No device access (previews, renderer, tests). */
@@ -62,12 +62,14 @@ class AndroidLensHardware(context: Context) : LensHardware {
     }
 
     private fun probeAePriority(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return false
         return runCatching {
             cameraManager.cameraIdList.any { id ->
-                val modes = cameraManager.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES)
-                modes != null && modes.any { it != CameraCharacteristics.CONTROL_AE_PRIORITY_MODE_OFF }
+                val camera = cameraManager.getCameraCharacteristics(id)
+                val manual = camera.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                    ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
+                manual || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+                    camera.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES)
+                        ?.any { it != CameraCharacteristics.CONTROL_AE_PRIORITY_MODE_OFF } == true)
             }
         }.getOrDefault(true)
     }

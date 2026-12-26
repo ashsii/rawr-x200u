@@ -50,6 +50,8 @@ struct CameraContextMetadata {
     // The lens route has a separate full-size capture stream (LensRoute::photoStream): merges take its bursts, so
     // the viewfinder-size multiframe ring and warm arena would never be used.
     bool photoStream = false;
+    // The session forces a 14-bit readout (LensRoute::expects14Bit): the first frames are sampled to prove it.
+    bool expects14Bit = false;
     // Recipe capture streams require a measured viewfinder floor before borrowing exposure.
     bool guardStillExposure = false;
     uint32_t rawPreviewCfa = 0;  // RGGB=0, GRBG=1, GBRG=2, BGGR=3.

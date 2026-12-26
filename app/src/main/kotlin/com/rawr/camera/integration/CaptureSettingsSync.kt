@@ -185,21 +185,17 @@ internal class CaptureSettingsSync(
         }
     }
 
+    /** Camera2 LED only: front screen flash belongs to the window. */
+    fun updateFlash(state: com.rawr.camera.model.CaptureUiState) {
+        previewCoordinator.setFlashMode(state.hardwareFlashMode)
+    }
+
     /**
      * Arms/clears the native idle-preview crop to the exact record window.
      * 16:9 outputs crop the open-gate preview to the centered record rect;
      * Open Gate and Photo show the full frame (clear). Output sizes are
      * sensor-landscape, matching the recorder's frame sizes.
      */
-    /**
-     * What the camera's flash runs: in photo the saved flash mode, in video the torch (0 off, 1 auto, 2 on, 3 torch).
-     * Sent again on a lens or mode change; a lens without a flash ignores it.
-     */
-    fun updateFlash(state: com.rawr.camera.model.CaptureUiState) {
-        val applied = if (state.captureMode == CaptureMode.Video) (if (state.videoTorch) 3 else 0) else state.flashMode.ordinal
-        previewCoordinator.setFlashMode(applied)
-    }
-
     fun updatePreviewCrop(mode: CaptureMode, resolution: VideoResolutionMode) {
         // The recorder's frame (VideoCropRequest); native resolves Open Gate and applies the
         // aspect with the same rule, for the viewfinder and the prewarm.

@@ -10,16 +10,19 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import com.rawr.camera.BuildConfig
 
+private val publishTestTags = BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "benchmark"
+
 /**
  * Debug and release-optimized benchmark builds publish every testTag as a `resource-id`, so adb scripts can
- * address controls by tag. Popup windows (dialogs, dropdowns) have their own root and are not covered.
+ * address controls by tag. Apply this modifier separately to popup windows, which have their own root.
  */
-@Composable
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+internal fun Modifier.exposeTestTags(): Modifier =
+    if (publishTestTags) semantics { testTagsAsResourceId = true } else this
+
+@Composable
 private fun ExposeTestTags(content: @Composable () -> Unit) {
-    if (BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "benchmark") {
-        Box(Modifier.semantics { testTagsAsResourceId = true }) { content() }
-    } else content()
+    if (publishTestTags) Box(Modifier.exposeTestTags()) { content() } else content()
 }
 
 @Composable

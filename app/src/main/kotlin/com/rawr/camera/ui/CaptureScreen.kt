@@ -55,6 +55,7 @@ fun CaptureScreen(
         CaptureStateHaptics(state)
         // Material parts of the screen (menus, switches) use the chosen accent too.
         MaterialTheme(colorScheme = MaterialTheme.colorScheme.copy(primary = accent, secondary = CaptureColors.AccentSoft)) {
+        // The inset behind the front camera and the minimal-mode top spacer stay dark.
         Surface(modifier.fillMaxSize(), color = Color.Black) {
             PhysicalCaptureLayout(
                 state = state,
@@ -81,6 +82,7 @@ fun CaptureScreen(
                     Modifier
                         .fillMaxSize()
                         .statusBarsPadding()
+                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top))
                         .navigationBarsPadding()
             )
         }

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
+    <exclude domain="sharedpref" path="hardware_shutter.xml" />
     <!-- Recovery URIs belong to this device's media provider, not a restored phone. -->
     <exclude domain="file" path="still_jobs/" />
     <!-- Device-local thumbnail URI cache: MediaStore IDs are not stable across restores. -->

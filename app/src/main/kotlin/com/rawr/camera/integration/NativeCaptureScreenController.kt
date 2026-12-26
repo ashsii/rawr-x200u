@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 class NativeCaptureScreenController(
     private val coordinator: RawPreviewCoordinator,
-    private val requestStillCapture: (CaptureOutputFormat) -> Long,
+    private val requestStillCapture: suspend (CaptureOutputFormat) -> Long,
     private val onCaptureQueued: (CaptureOutputFormat) -> Unit = {},
     private val pollStillCompletion: () -> List<StillCaptureCoordinator.CompletionEvent>,
     private val onToneScrubbed: (ToneParameter, Int) -> Unit = { _, _ -> },
@@ -282,7 +282,7 @@ class NativeCaptureScreenController(
 
     private fun PresentationCaptureAction.isDurableCapturePreference(): Boolean = when (this) {
         CycleOutputFormat, is SetOutputFormat, is SetWaveformMode -> true
-        is ToggleOverlayArmed, is ToggleFalseColor, is ToggleScope, is SetFlashMode -> true
+        is ToggleOverlayArmed, is ToggleFalseColor, is ToggleScope, is SetFlashMode, is SetVideoTorch, is SetScreenFlash -> true
         ToggleFilmSim, ToggleMultiframe -> true
         is SetCaptureGrid -> true
         is SetCaptureMode, CycleVideoResolution, CycleVideoFps, ToggleVideoLog, is SetVideoAspect, is SetPhotoAspect -> true
@@ -479,9 +479,11 @@ class NativeCaptureScreenController(
         captureQueue.enqueue(format) { foregroundToken() === token }
     }
 
-    private fun captureStill(format: CaptureOutputFormat) {
+    private suspend fun captureStill(format: CaptureOutputFormat) {
         val nativeRequestId = try {
             requestStillCapture(format)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: RuntimeException) {
             android.util.Log.e("RawrCamCapture", "Capture preparation failed", error)
             0L
@@ -530,8 +532,15 @@ class NativeCaptureScreenController(
             )
         }
         val prepared = snapshotPresentation.prepare(state.value, snapshot) ?: return
+        val previousFps = state.value.videoFps
         update { current ->
             prepared.project(current, focusRequestIds.get(), whiteBalanceRequestIds.get())
+        }
+        // The first snapshot from a newly opened lens tells us which group it
+        // belongs to. Push its rate before accepting any more exposure telemetry.
+        val current = state.value
+        if (current.captureMode == CaptureMode.Video && current.videoFps != previousFps) {
+            coordinator.setVideoMode(true, current.videoFps)
         }
         selfTimer.reconcile()
     }

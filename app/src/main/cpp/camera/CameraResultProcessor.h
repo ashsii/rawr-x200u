@@ -10,8 +10,9 @@
 #include "metadata/FrameMetadataSnapshot.h"
 namespace rawrcam::camera {
 struct CameraResultActions {
+    uint64_t requestSerial = 0;
     std::optional<metadata::FrameMetadataSnapshot> frame;
-    bool fallbackToAuto = false;
+    std::optional<ExposureControlMode> rejectedHalPriority;
     // Manual WB just got the seed it fell back to auto without: resubmit to apply it.
     bool manualWbSeeded = false;
     bool optimizedStill = false;

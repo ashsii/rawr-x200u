@@ -85,7 +85,7 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
                            const std::function<void(VkCommandBuffer, VkImageView, uint32_t, uint32_t)>& sceneMeter,
                            const rawrcam::geometry::LensDistortionModel* lensDistortion,
                            const color::DcpProfilePtr& dcp, float dcpWeight1, uint32_t lensMirror) {
-    if (!resources_.tonemap_ || imageIndex >= output_.images_.size() || frameSlot >= resources_.monitor_.size() ||
+    if (!resources_.tonemap_ || imageIndex >= output_.encoderImageCount() || frameSlot >= resources_.monitor_.size() ||
         rawWidth < output_.extent_.width || rawHeight < output_.extent_.height)
         throw std::runtime_error("video output unavailable or RAW geometry invalid");
     std::array<VkImageMemoryBarrier, 4> begins{};
@@ -102,8 +102,9 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
         b.image = image;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     };
-    addBegin(output_.images_[imageIndex],
-             output_.initialized_[imageIndex] ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED, 0);
+    if (!output_.directYuv())
+        addBegin(output_.images_[imageIndex],
+                 output_.initialized_[imageIndex] ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED, 0);
     if (monitorEnabled)
         addBegin(resources_.monitor_[frameSlot].image,
                  resources_.monitorInitialized_[frameSlot] ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -144,7 +145,9 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
     // Submitting the frame in parts lets the GPU run the encoder's own
     // input conversion between them instead of queueing it behind one long
     // command buffer.
-    if (splitSubmit) command = splitSubmit(command);
+    // Direct YUV has no platform conversion to interleave, so keep the
+    // entire recording in one command buffer and one submission.
+    if (splitSubmit && !output_.directYuv()) command = splitSubmit(command);
     const std::array<float, 3> gains{rawFrame.wb[0], 0.5f * (rawFrame.wb[1] + rawFrame.wb[2]), rawFrame.wb[3]};
     auto& stage = *resources_.post_[frameSlot];
     rawr::post::DenoiseRequest denoise{};
@@ -189,7 +192,7 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
     if (resources_.tonemap_->lookEngine()) recordDynamicRange(command, frameSlot, stage, cameraToAp1, params);
     timing.markVideoPostDone(command, frameSlot);
     vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stagePool, 14);
-    if (splitSubmit) command = splitSubmit(command);
+    if (splitSubmit && !output_.directYuv()) command = splitSubmit(command);
     VkImageMemoryBarrier postReady{};
     postReady.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     postReady.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -204,10 +207,12 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
     tone.commandBuffer = command;
     tone.input = {stage.sdrOutputView(), VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_LAYOUT_GENERAL, output_.extent_.width,
                   output_.extent_.height};
-    tone.output = {output_.views_[imageIndex], output_.outputFormat_, VK_IMAGE_LAYOUT_GENERAL, output_.extent_.width,
-                   output_.extent_.height};
+    tone.output = {output_.directYuv() ? VK_NULL_HANDLE : output_.views_[imageIndex], output_.outputFormat_,
+                   VK_IMAGE_LAYOUT_GENERAL, output_.extent_.width, output_.extent_.height};
+    if (output_.directYuv()) tone.yuv = output_.yuv_->target(imageIndex);
+    const auto monitor = resources_.monitorExtent();
     tone.monitor = {monitorEnabled ? resources_.monitor_[frameSlot].view : resources_.dummyMonitor_.view,
-                    VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, output_.extent_.width, output_.extent_.height};
+                    VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, monitor.width, monitor.height};
     tone.monitorEnabled = monitorEnabled;
     if (stage.coloroppToneRequired() && params.renderTransform == tonemap::RenderTransform::Existing) {
         tone.highlightCompression = rawr::highlight::coloroppToneCompression(activeConfig.highlightCompression);
@@ -223,20 +228,39 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
             if (dcp) look->profileToneCurve = dcp->toneCurve;
             resources_.lookSync_->sync(*look);
         }
+    const auto transferEncoder = [&](bool acquire) {
+        VkBufferMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        barrier.srcAccessMask = acquire ? 0 : VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = acquire ? VK_ACCESS_SHADER_WRITE_BIT : 0;
+        barrier.srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_EXTERNAL : resources_.context_.queueFamily();
+        barrier.dstQueueFamilyIndex = acquire ? resources_.context_.queueFamily() : VK_QUEUE_FAMILY_EXTERNAL;
+        barrier.buffer = tone.yuv.buffer;
+        barrier.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(command, acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             acquire ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, nullptr, 1, &barrier, 0, nullptr);
+    };
+    if (output_.directYuv()) transferEncoder(true);
     resources_.tonemap_->record(tone);
     vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stagePool, 15);
     resources_.stagePending_[frameSlot] = true;
-    VkImageMemoryBarrier end{};
-    end.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    end.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    end.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    end.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    end.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    end.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    end.image = output_.images_[imageIndex];
-    end.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
-                         nullptr, 0, nullptr, 1, &end);
+    if (output_.directYuv()) {
+        transferEncoder(false);
+    } else {
+        VkImageMemoryBarrier end{};
+        end.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        end.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        end.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        end.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        end.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        end.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        end.image = output_.images_[imageIndex];
+        end.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &end);
+        output_.initialized_[imageIndex] = true;
+    }
     if (monitorEnabled) {
         VkImageMemoryBarrier monitorReady{};
         monitorReady.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -245,11 +269,10 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
         monitorReady.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         monitorReady.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         monitorReady.image = resources_.monitor_[frameSlot].image;
-        monitorReady.subresourceRange = end.subresourceRange;
+        monitorReady.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
                              nullptr, 0, nullptr, 1, &monitorReady);
         resources_.monitorInitialized_[frameSlot] = true;
     }
-    output_.initialized_[imageIndex] = true;
 }
 }  // namespace rawrcam::video

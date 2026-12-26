@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <optional>
 
 #include "camera/CameraControlTypes.h"
@@ -15,6 +16,13 @@ struct WhiteBalanceEstimate {
 
 // Gesture axes are explicit: native requested values can lag the UI readout.
 enum WhiteBalanceEditedAxis : int32_t { WbSeedBoth = 0, WbTemperature = 1, WbTint = 2, WbBoth = 3 };
+
+inline bool whiteBalanceModeSupported(const CameraControlCapabilities& caps, WhiteBalanceControlMode mode) {
+    if (mode == WhiteBalanceControlMode::Auto) return true;
+    if (mode == WhiteBalanceControlMode::ManualTempTint) return caps.manualGainsSupported;
+    const auto& modes = caps.supportedAwbModes;
+    return std::find(modes.begin(), modes.end(), static_cast<uint8_t>(mode)) != modes.end();
+}
 
 // Pure camera policy. Caller owns locking and Camera2 submission. Estimation runs
 // on entry or snapshot publication, never on the CaptureResult callback.

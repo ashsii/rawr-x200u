@@ -88,6 +88,9 @@ struct SampledFullSizeCheck {
 [[nodiscard]] std::optional<std::array<float, 4>> sampleRawBlackFloor(
     AImage* image, AHardwareBuffer* ahb, int acquireFenceFd, int cfa);
 
+// rawSampledMaximum of a live camera frame, under the same conditions.
+[[nodiscard]] std::optional<uint16_t> sampleRawMaximum(AImage* image, AHardwareBuffer* ahb, int acquireFenceFd);
+
 [[nodiscard]] std::string sampleRawContentStats(AImage* image, AHardwareBuffer* ahb, int acquireFenceFd,
                                                 const RawContentStatsInput& input);
 

@@ -19,8 +19,8 @@ modification metadata, absent source offsets and dates, and split root/RAW time
 groups through the real converter. Legacy/current GPS version contexts remain
 distinguished when timestamp tags require an Exif version floor.
 
-The existing `mov_muxer` scenarios also check all ten date fields and the keyed
-creation date: MP4/MOV, representative UTC offsets, one 64-bit date-header case,
+The existing `mov_muxer` scenarios also check that all ten date fields and the
+keyed creation date use UTC: MP4/MOV, representative capture offsets, one 64-bit date-header case,
 and interrupted recovery with a partial index tail and GPS/LOG coexistence.
 
 For memory checks, configure a separate build with `-DRAWR_SANITIZERS=ON`.

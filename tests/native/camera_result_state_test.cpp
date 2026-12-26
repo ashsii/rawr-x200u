@@ -4,7 +4,9 @@
 #include <limits>
 
 #include "camera/CameraResultState.h"
+#include "camera/ExposureIntent.h"
 #include "camera/StillFocus.h"
+#include "color/RawrAutoExposure.h"
 
 using namespace rawrcam::camera;
 using rawrcam::metadata::FrameMetadataSnapshot;
@@ -14,6 +16,8 @@ CameraControlState controls(ExposureControlMode mode = ExposureControlMode::Auto
     state.exposureMode = mode;
     state.requestedExposureTimeNs = 10000000;
     state.requestedSensitivity = 100;
+    state.capabilities.halShutterPrioritySupported = true;
+    state.capabilities.halIsoPrioritySupported = true;
     state.capabilities.priorityAeTargetFpsMin = 15;
     state.capabilities.priorityAeTargetFpsMax = 30;
     return state;
@@ -55,6 +59,114 @@ void requestProvenance() {
     assert(CameraRequestProvenance::from(controls(ExposureControlMode::Manual), 1).expectedAePriority ==
            camera2_priority::kOff);
     assert(request.optimizedStillRequestId == 0);
+}
+
+void deviceAeShutterPriority() {
+    namespace ae = rawrcam::color::rawr_ae;
+    using namespace camera2_priority;
+    for (int fps : {0, 24, 30, 60}) {
+        CameraControlState state;
+        auto& caps = state.capabilities;
+        caps.manualExposureSupported = true;
+        caps.exposureTimeMinNs = 100'000;
+        caps.exposureTimeMaxNs = 1'000'000'000;
+        caps.sensitivityMin = 50;
+        caps.sensitivityMax = 3200;
+        constexpr bool rawrAe = false;
+        updateSupport(caps, rawrAe, true, false);
+        assert(caps.shutterPrioritySupported && !caps.isoPrioritySupported && !caps.aePriorityTagAvailable);
+        assert(!shouldSolveExposure(state, rawrAe, true));  // Auto remains device-owned.
+
+        CameraCadencePolicy cadence;
+        cadence.setVideoMode(fps > 0, fps);
+        ExposureIntent saved;
+        saved.mode = ExposureControlMode::ShutterPriority;
+        saved.shutterNs = 7'812'500;
+        if (fps) saved.angle = 180;
+        saved.restore(state, cadence);
+        const int64_t shutter = fps ? 500'000'000 / fps : saved.shutterNs;
+        assert(state.exposureMode == ExposureControlMode::ShutterPriority && state.requestedExposureTimeNs == shutter);
+        assert(shouldSolveExposure(state, rawrAe, true));
+        assert(forRequest(state) == kOff);
+        assert(CameraRequestProvenance::from(state, 1).exposureMode == ExposureControlMode::Auto);
+
+        ae::SolveRequest r;
+        r.mode = ae::Mode::ShutterPriority;
+        r.lockedShutterNs = state.requestedExposureTimeNs;
+        if (fps) r.limits.shutterMaxNs = cameraVideoExposureMaxNs(state, true);
+        for (int iso : {200, 800}) {
+            r.exposure = double(shutter) * iso;
+            const auto pair = ae::solve(r);
+            state.rawrAeActive = true;
+            state.rawrAeExposureTimeNs = pair.shutterNs;
+            state.rawrAeSensitivity = pair.iso;
+            const auto request = CameraRequestProvenance::from(state, 2);
+            assert(request.exposureMode == ExposureControlMode::Manual && request.expectedAePriority == kOff);
+            assert(request.requestedExposureTimeNs == shutter && request.requestedSensitivity == iso);
+        }
+        state.flashMode = 1;
+        assert(!shouldSolveExposure(state, rawrAe, true) && !usesRawrPair(state));
+        state.flashMode = 3;
+        assert(shouldSolveExposure(state, rawrAe, true));  // Torch does not require flash AE.
+        state.flashMode = 0;
+        state.rawrAeActive = false;
+        updateSupport(caps, rawrAe, true, true);  // Full Manual Instead of Priority
+        assert(!caps.shutterPrioritySupported && !shouldSolveExposure(state, rawrAe, true));
+        updateSupport(caps, rawrAe, false, false);
+        assert(!caps.shutterPrioritySupported && !shouldSolveExposure(state, rawrAe, false));
+        updateSupport(caps, true, true, false);
+        assert(caps.shutterPrioritySupported && caps.isoPrioritySupported);
+        caps.halShutterPrioritySupported = true;
+        updateSupport(caps, rawrAe, true, false);
+        assert(caps.shutterPrioritySupported && !shouldSolveExposure(state, rawrAe, true));
+        assert(forRequest(state) == kSensorExposureTimePriority);
+        caps.halShutterPrioritySupported = caps.manualExposureSupported = false;
+        updateSupport(caps, rawrAe, true, false);
+        assert(!caps.shutterPrioritySupported && !shouldSolveExposure(state, rawrAe, true));
+    }
+}
+
+void priorityAfterLensSwitch() {
+    for (auto mode : {ExposureControlMode::ShutterPriority, ExposureControlMode::IsoPriority}) {
+        CameraCadencePolicy cadence;
+        ExposureIntent saved;
+        auto original = controls(mode);
+        original.requestedExposureTimeNs = 8000000;
+        original.requestedSensitivity = 800;
+        saved.selectMode(original, cadence);
+
+        // New lens: Rawr can solve S/I, but the camera itself only supports Auto and M.
+        auto state = controls();
+        auto& caps = state.capabilities;
+        caps.manualExposureSupported = caps.shutterPrioritySupported = caps.isoPrioritySupported = true;
+        caps.halShutterPrioritySupported = caps.halIsoPrioritySupported = false;
+        caps.exposureTimeMinNs = 100000;
+        caps.exposureTimeMaxNs = 1000000000;
+        caps.sensitivityMin = 50;
+        caps.sensitivityMax = 6400;
+        saved.restore(state, cadence);
+        const auto startup = CameraRequestProvenance::from(state, 14);
+        assert(startup.exposureMode == ExposureControlMode::Auto);
+        assert(startup.expectedAePriority == camera2_priority::kOff);
+        CameraResultState results;
+        auto result = echoes();
+        result.aePriority = camera2_priority::kOff;
+        // More than two mismatching Auto frames used to trigger the HAL failure fallback.
+        for (int i = 0; i < 3; ++i)
+            assert(!results.observe(state, frame(1000000000 + i * 33333333), result, &startup, 14, false));
+        assert(state.exposureMode == mode);
+        if (mode == ExposureControlMode::ShutterPriority) assert(state.requestedExposureTimeNs == 8000000);
+        else assert(state.requestedSensitivity == 800);
+
+        state.rawrAeActive = true;
+        state.rawrAeExposureTimeNs = 8000000;
+        state.rawrAeSensitivity = 800;
+        const auto solved = CameraRequestProvenance::from(state, 15);
+        assert(solved.exposureMode == ExposureControlMode::Manual);
+        assert(solved.requestedExposureTimeNs == 8000000 && solved.requestedSensitivity == 800);
+        state.flashMode = 1;  // Flash metering temporarily returns ownership to device Auto.
+        assert(CameraRequestProvenance::from(state, 16).exposureMode == ExposureControlMode::Auto);
+    }
 }
 
 void repeatingTelemetryAndOneShotIsolation() {
@@ -241,12 +353,18 @@ void sensitivityEndpoints() {
     observed.sensitivity = 800;
     results.observe(state, observed, {}, &request, 1, true);
     assert(results.sensitivityReportedPerRequest() == 8);  // Dark frame cannot poison it.
+    state.capabilities.advertisedSensitivityMax = 3200;
+    state.capabilities.sensitivityMax = 12800;
     request.requestedSensitivity = 3200;
     observed.sensitivity = 12800;
     results.observe(state, observed, {}, &request, 1, true);
     assert(results.sensitivityReportedPerRequest() == 8);
+    request.requestedSensitivity = 6400;
+    observed.sensitivity = 3200;  // Clamped extended ISO is not a new coordinate.
+    results.observe(state, observed, {}, &request, 1, true);
+    assert(results.sensitivityReportedPerRequest() == 8);
     request.requestedSensitivity = 800;
-    observed.sensitivity = 6400;  // Report coordinate exceeds manual request max.
+    observed.sensitivity = 6400;  // Report coordinate exceeds the advertised request max.
     results.observe(state, observed, {}, &request, 1, true);
     assert(results.sensitivityReportedPerRequest() == 8);
     request.exposureMode = ExposureControlMode::Auto;
@@ -416,6 +534,8 @@ void focusOwnershipAndFreshness() {
 int main() {
     focusOwnershipAndFreshness();
     requestProvenance();
+    deviceAeShutterPriority();
+    priorityAfterLensSwitch();
     repeatingTelemetryAndOneShotIsolation();
     frameRateObservation();
     whiteBalanceFreezing();

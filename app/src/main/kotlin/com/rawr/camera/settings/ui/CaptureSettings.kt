@@ -1,29 +1,94 @@
 package com.rawr.camera.settings.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
+import android.view.KeyEvent
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.rawr.camera.CameraButtonService
+import com.rawr.camera.R
+import com.rawr.camera.ShutterKey
+import com.rawr.camera.i18n.tr
 import com.rawr.camera.settings.architecture.*
 import com.rawr.camera.settings.model.*
+import com.rawr.camera.ui.exposeTestTags
 import kotlin.math.roundToInt
 
 @Composable
 internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch) {
     val context = LocalContext.current
+    var shutterKey by remember(context) { mutableStateOf(ShutterKey.load(context)) }
+    val shortcutConnected by CameraButtonService.connected.collectAsStateWithLifecycle()
+    var showShortcut by remember { mutableStateOf(false) }
+    if (showShortcut) {
+        AlertDialog(
+            modifier = Modifier.exposeTestTags().testTag(SettingsTestTags.CAMERA_SHORTCUT_DIALOG),
+            onDismissRequest = { showShortcut = false },
+            title = { Text(tr("Press once to open Rawr")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(context.getString(R.string.camera_button_description))
+                    Text(tr("Turn Rawr camera button on or off in Android Accessibility. If needed, use Shutter button here to teach Rawr your camera key. Volume keys stay local to the viewfinder."))
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    modifier = Modifier.testTag(SettingsTestTags.CAMERA_SHORTCUT_ACCESSIBILITY),
+                    onClick = {
+                        showShortcut = false
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, tr("Open Accessibility in Android Settings."), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                ) { Text(tr("Open Accessibility")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showShortcut = false }, modifier = Modifier.testTag(SettingsTestTags.CAMERA_SHORTCUT_CANCEL)) {
+                    Text(tr("Cancel"))
+                }
+            }
+        )
+    }
+    var learningShutter by remember { mutableStateOf(false) }
+    if (learningShutter) {
+        ShutterKeyDialog(
+            onDismiss = { learningShutter = false },
+            onSave = {
+                ShutterKey.save(context, it)
+                shutterKey = it
+                learningShutter = false
+            }
+        )
+    }
     fun locationPermitted() = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
         .any { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
     var locationGranted by remember(context) { mutableStateOf(locationPermitted()) }
@@ -44,6 +109,20 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                 value = enabledLenses.joinToString(" · ") { it.name }.ifEmpty { null },
                 testTag = SettingsTestTags.row("Capture", "lens"),
                 onClick = { dispatch.invoke(OpenSection(SettingsSection.Lens)) }
+            )
+            SettingDivider()
+            SettingsRow(
+                title = "Shutter button",
+                value = shutterKey?.label() ?: "Camera and Volume Down",
+                testTag = SettingsTestTags.row("Capture", "shutter_button"),
+                onClick = { learningShutter = true }
+            )
+            SettingDivider()
+            SettingsRow(
+                title = "Press once to open Rawr",
+                value = if (shortcutConnected) "Connected" else "Off",
+                testTag = SettingsTestTags.row("Capture", "camera_shortcut"),
+                onClick = { showShortcut = true }
             )
             SettingDivider()
             ToggleSubmenuRow(
@@ -93,6 +172,79 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
             }
         }
     }
+}
+
+private fun ShutterKey.label() = "${KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")} · $code / $scan"
+
+@Composable
+private fun ShutterKeyDialog(onDismiss: () -> Unit, onSave: (ShutterKey?) -> Unit) {
+    val focus = remember { FocusRequester() }
+    var detected by remember { mutableStateOf<ShutterKey?>(null) }
+    var servicePress by remember { mutableStateOf<Long?>(null) }
+    val connected by CameraButtonService.connected.collectAsStateWithLifecycle()
+    var status by remember { mutableStateOf("No key detected yet.") }
+    fun detect(event: KeyEvent, fromService: Boolean = false) {
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return
+        if (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_ESCAPE) return
+        detected = ShutterKey.candidate(event.keyCode, event.scanCode)
+        // The same press can arrive first via Accessibility, then through the dialog.
+        if (fromService) servicePress = event.downTime
+        status = when {
+            event.keyCode == KeyEvent.KEYCODE_FOCUS -> "Focus only. Press all the way down."
+            detected == null -> "No usable key code."
+            !ShutterKey.matchesShortcut(event.keyCode, event.scanCode, detected) || event.isPrintingKey ->
+                "Viewfinder only. This key cannot open Rawr."
+            servicePress == event.downTime -> "Detected by Accessibility."
+            connected -> "Detected in Rawr only. Accessibility did not receive this press."
+            else -> "Turn on “Press once to open Rawr” to use this key outside the app."
+        }
+    }
+    AlertDialog(
+        modifier = Modifier.exposeTestTags().testTag(SettingsTestTags.SHUTTER_KEY_DIALOG)
+            .onPreviewKeyEvent {
+                val event = it.nativeKeyEvent
+                if (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                    return@onPreviewKeyEvent false
+                }
+                detect(event)
+                true
+            }
+            .focusRequester(focus)
+            .focusable(),
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Shutter button")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                LaunchedEffect(focus) { focus.requestFocus() }
+                val dialogView = LocalView.current
+                LifecycleResumeEffect(dialogView) {
+                    CameraButtonService.learning = { event ->
+                        val focused = dialogView.hasWindowFocus()
+                        if (focused) detect(event, fromService = true)
+                        focused
+                    }
+                    onPauseOrDispose { CameraButtonService.learning = null }
+                }
+                Text(tr("Fully press the camera button, then tap Save."))
+                detected?.let { Text(it.label(), modifier = Modifier.testTag(SettingsTestTags.SHUTTER_KEY_DETECTED)) }
+                Text(tr(status), modifier = Modifier.testTag(SettingsTestTags.SHUTTER_KEY_STATUS))
+                if (detected == null) {
+                    Text(tr("Try Volume Down to check detection. If only that works, Android may not be passing the camera button to Rawr."))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(detected) },
+                enabled = detected != null,
+                modifier = Modifier.testTag(SettingsTestTags.SHUTTER_KEY_SAVE)
+            ) { Text(tr("Save")) }
+        },
+        dismissButton = {
+            TextButton(onClick = { onSave(null) }, modifier = Modifier.testTag(SettingsTestTags.SHUTTER_KEY_RESET)) { Text(tr("Reset")) }
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag(SettingsTestTags.SHUTTER_KEY_CANCEL)) { Text(tr("Cancel")) }
+        }
+    )
 }
 
 @Composable
@@ -215,14 +367,14 @@ internal fun ExposureSettings(state: SettingsUiState, dispatch: SettingsDispatch
                 title = "Anti-flicker",
                 selected = state.values.antiFlicker,
                 values = AntiFlicker.entries,
-                // With rawr AE, Auto uses the mains frequency of where the phone is (its own detection is off).
+                // With rawr AE, Auto keeps to 60 Hz where the mains is; on 50 Hz it looks for flicker.
                 label = { value ->
-                    val hz = if (value == AntiFlicker.Auto && ae.enabled) mainsHzForRegion(mainsRegion) else null
-                    if (hz != null) "${value.label} ($hz Hz)" else value.label
+                    val fixed = value == AntiFlicker.Auto && ae.enabled && mainsHzForRegion(mainsRegion) == 60
+                    if (fixed) "${value.label} (60 Hz)" else value.label
                 },
                 supportingText = "Keeps shutter speeds in step with mains lighting so it doesn't band. " +
-                    "Applies to both auto exposures; no effect in Manual. With rawr AE, Auto assumes the mains " +
-                    "frequency of the country the phone is in; pick 50 or 60 Hz if that is wrong."
+                    "Applies to both auto exposures; no effect in Manual. With rawr AE in a 50 Hz country, Auto " +
+                    "limits the shutter only while it sees lights flicker; pick 50 Hz if bands still show."
             ) { dispatch.invoke(SetAntiFlicker(it)) }
         }
         // Device AE only: rawr AE has its own Digital Gain and runs S/I itself.
@@ -246,8 +398,9 @@ internal fun ExposureSettings(state: SettingsUiState, dispatch: SettingsDispatch
             SettingsGroup(
                 description =
                     if (prioritySupported) {
-                        "Locking shutter or ISO enters full Manual instead of shutter/ISO priority, " +
-                            "even when the camera supports priority modes."
+                        "Turn on to lock both shutter and ISO together. When off, locking the shutter keeps ISO " +
+                            "automatic in Photo and Video. Rawr adjusts ISO if the camera lacks shutter priority. " +
+                            "ISO priority requires camera support."
                     } else {
                         "This camera has no shutter/ISO priority; locking shutter or ISO always enters full Manual."
                     }

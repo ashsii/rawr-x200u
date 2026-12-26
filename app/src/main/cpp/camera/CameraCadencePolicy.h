@@ -14,6 +14,15 @@ struct ShutterAngleChoice {
     int64_t exposureTimeNs;
 };
 
+// A rolling shutter needs a moment between exposures. On the X200 Ultra a
+// shutter as long as the frame adds 0.10-0.16 ms to it, so 60 fps ran at 59.44.
+inline constexpr int64_t kVideoReadoutMarginNs = 200'000;
+
+// Longest shutter that keeps the frame rate. Still a 360 degree choice.
+constexpr int64_t longestVideoExposureNs(int64_t framePeriodNs) {
+    return framePeriodNs > 2 * kVideoReadoutMarginNs ? framePeriodNs - kVideoReadoutMarginNs : framePeriodNs;
+}
+
 // Camera request cadence belongs to the native camera owner. Recording
 // acceptance is supplied by the controller before committing this state.
 class CameraCadencePolicy final {
@@ -32,13 +41,13 @@ class CameraCadencePolicy final {
     int previewFloor() const { return videoMode_ ? videoFps_ : photoFloor_; }
     int64_t capExposure(int64_t exposure) const {
         const auto fps = recording() ? recordingFps_ : videoMode_ ? videoFps_ : 0;
-        return fps > 0 ? std::min(exposure, int64_t{1000000000} / fps) : exposure;
+        return fps > 0 ? std::min(exposure, longestVideoExposureNs(int64_t{1000000000} / fps)) : exposure;
     }
     std::vector<ShutterAngleChoice> shutterChoices(int64_t minNs, int64_t maxNs) const {
         std::vector<ShutterAngleChoice> choices;
         if (!videoMode_ || minNs <= 0 || maxNs < minNs) return choices;
         const auto fps = recording() ? recordingFps_ : videoFps_;
-        if (minNs > int64_t{1000000000} / fps) return choices;
+        if (minNs > longestVideoExposureNs(int64_t{1000000000} / fps)) return choices;
         choices.push_back({(static_cast<double>(minNs) * fps / 1000000000.0) * 360.0, minNs});
         for (const auto angle : kAngles) {
             const auto ns = exposureForAngle(angle);
@@ -90,7 +99,8 @@ class CameraCadencePolicy final {
    private:
     int64_t exposureForAngle(double angle) const {
         const auto fps = recording() ? recordingFps_ : videoFps_;
-        return std::max(int64_t{1}, static_cast<int64_t>((1000000000.0 / fps) * (angle / 360.0)));
+        const auto exposure = static_cast<int64_t>((1000000000.0 / fps) * (angle / 360.0));
+        return std::max(int64_t{1}, std::min(exposure, longestVideoExposureNs(int64_t{1000000000} / fps)));
     }
     inline static constexpr std::array<double, 11> kAngles{1.40625, 2.8125, 5.625, 11.25, 22.5, 45, 90, 135, 180, 270, 360};
     int photoFloor_ = 15;

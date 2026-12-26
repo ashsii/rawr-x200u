@@ -96,10 +96,11 @@ void setPersistentDiagnosticsEnabled(EngineHandle h, bool v) noexcept {
 void setPersistZslRingEnabled(EngineHandle h, bool v) noexcept {
     if (h) engine(h)->setPersistZslRingEnabled(v);
 }
-uint32_t prepareExperimentalMultiframe(EngineHandle h, uint32_t maxFrames, bool rextureLongFrame, bool quadMerge) noexcept {
+uint32_t prepareExperimentalMultiframe(EngineHandle h, uint32_t maxFrames, bool rextureLongFrame, bool quadMerge,
+                                      uint64_t litSinceNs) noexcept {
     if (!h) return 0u;
     try {
-        return engine(h)->prepareExperimentalMultiframe(maxFrames, rextureLongFrame, quadMerge);
+        return engine(h)->prepareExperimentalMultiframe(maxFrames, rextureLongFrame, quadMerge, litSinceNs);
     } catch (const std::exception& e) {
         LOGE("MULTIFRAME_PREPARATION_FAILED error=%s", e.what());
         return UINT32_MAX;
@@ -177,6 +178,9 @@ void setAePriorityDisabled(EngineHandle h, bool disabled) noexcept {
 void setFaceDetectionEnabled(EngineHandle h, bool enabled) noexcept {
     if (h) engine(h)->cameraControls().setFaceDetectionEnabled(enabled);
 }
+void setDcg14Enabled(EngineHandle h, bool enabled) noexcept {
+    if (h) engine(h)->cameraControls().setDcg14Enabled(enabled);
+}
 bool setRecordingFps(EngineHandle h, int fps) noexcept { return h && engine(h)->cameraControls().setRecordingFps(fps); }
 void setPreviewForeground(EngineHandle h, bool foreground) noexcept {
     if (h) engine(h)->cameraControls().setForeground(foreground);
@@ -202,7 +206,7 @@ bool canRecoverStills(EngineHandle h) noexcept { return h && engine(h)->cameraCo
 void setVideoMode(EngineHandle h, bool video, int fps) noexcept {
     if (!h) return;
     engine(h)->cameraControls().setVideoMode(video, fps);
-    engine(h)->setVideoHighFps(video && fps > 30);
+    engine(h)->setVideoModeFps(video ? fps : 0);
 }
 void setShutterAngleDegrees(EngineHandle h, double degrees) noexcept {
     if (h) engine(h)->cameraControls().setShutterAngleDegrees(degrees);

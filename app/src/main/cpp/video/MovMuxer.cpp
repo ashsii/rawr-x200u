@@ -9,7 +9,6 @@
 #include <cstring>
 #include <cmath>
 #include <ctime>
-#include <cstdio>
 #include <limits>
 #include <iomanip>
 #include <locale>
@@ -60,10 +59,10 @@ std::string decimal(double value, int digits, int integerWidth, bool signedValue
     return out.str();
 }
 
-std::string fixDate(int64_t millis) {
+std::string utcDate(int64_t millis) {
     const time_t seconds = static_cast<time_t>(millis / 1000);
     tm utc{};
-    if (!gmtime_r(&seconds, &utc)) throw std::runtime_error("movie location UTC conversion failed");
+    if (!gmtime_r(&seconds, &utc)) throw std::runtime_error("movie date UTC conversion failed");
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S") << '.' << std::setfill('0') << std::setw(3)
@@ -83,23 +82,6 @@ MovMuxer::CaptureTime checkedCaptureTime(MovMuxer::CaptureTime time) {
 
 uint64_t movieDate(const std::optional<MovMuxer::CaptureTime>& time) {
     return time ? uint64_t(time->wallClockUnixMillis / 1000) + 2'082'844'800ULL : 0;
-}
-
-std::string creationDate(const MovMuxer::CaptureTime& time) {
-    const time_t seconds = static_cast<time_t>(time.wallClockUnixMillis / 1000 + int64_t(time.utcOffsetMinutes) * 60);
-    tm local{};
-    if (!gmtime_r(&seconds, &local)) throw std::runtime_error("movie capture time conversion failed");
-    const int offset = std::abs(time.utcOffsetMinutes);
-    char text[40];
-    // Apple's QuickTime creationdate uses ISO 8601 with the local offset in basic ±HHMM form and no
-    // fractional seconds. This is what iPhone files carry and what Android/OEM media scanners parse;
-    // extended offsets (+HH:MM) and milliseconds are ignored/mis-parsed by some of them.
-    const int size = std::snprintf(text, sizeof(text), "%04d-%02d-%02dT%02d:%02d:%02d%c%02d%02d",
-                                  local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour,
-                                  local.tm_min, local.tm_sec,
-                                  time.utcOffsetMinutes < 0 ? '-' : '+', offset / 60, offset % 60);
-    if (size <= 0 || size_t(size) >= sizeof(text)) throw std::runtime_error("movie capture time formatting failed");
-    return std::string(text, size_t(size));
 }
 
 void put8(Bytes& out, uint32_t v) { out.push_back(static_cast<uint8_t>(v)); }
@@ -1009,8 +991,9 @@ std::vector<uint8_t> MovMuxer::moov() const {
     put32(mvhd, 3);
     Bytes metadata;
     MdtaEntries entries;
+    // Some readers assume the keyed date is UTC even when it has a local offset.
     if (captureTime_)
-        entries.emplace_back("com.apple.quicktime.creationdate", utf8Data(creationDate(*captureTime_)));
+        entries.emplace_back("com.apple.quicktime.creationdate", utf8Data(utcDate(captureTime_->wallClockUnixMillis)));
     if (location_) {
         const auto& gps = *location_;
         const std::string coordinates = decimal(gps.latitude, 5, 2, true) + decimal(gps.longitude, 5, 3, true) + '/';
@@ -1032,7 +1015,7 @@ std::vector<uint8_t> MovMuxer::moov() const {
         }
         append(metadata, box("udta", userEntries));
         entries.emplace_back("com.apple.quicktime.location.ISO6709", utf8Data(coordinates));
-        if (gps.fixTimeMillis) entries.emplace_back("com.apple.quicktime.location.date", utf8Data(fixDate(gps.fixTimeMillis)));
+        if (gps.fixTimeMillis) entries.emplace_back("com.apple.quicktime.location.date", utf8Data(utcDate(gps.fixTimeMillis)));
         if (gps.horizontalAccuracyMeters)
             entries.emplace_back("com.apple.quicktime.location.accuracy.horizontal", utf8Data(decimal(*gps.horizontalAccuracyMeters, 2, 1, false)));
     }

@@ -60,6 +60,9 @@ struct RawBlockUniformity {
 // cheap on binned viewfinder frames; it never changes the frame's levels.
 [[nodiscard]] std::optional<std::array<float, 4>> rawBlackFloor(const RawPixelSource& source, int cfa);
 
+// Highest code on a sparse grid (about 3000 quads of a binned frame); nullopt for an unreadable source.
+[[nodiscard]] std::optional<uint16_t> rawSampledMaximum(const RawPixelSource& source);
+
 // One-line summary of the RAW plane content, to tell a black or garbage
 // sensor buffer apart from a development problem in device logs.
 [[nodiscard]] std::string rawContentStatsLine(const RawPixelSource& source, const RawContentStatsInput& input);

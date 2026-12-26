@@ -380,7 +380,8 @@ struct TonemapEngine::Impl {
     void createDescriptorResources() {
         std::vector<VkDescriptorSetLayoutBinding> bindings{
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, videoYuv(outputFormat) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+             1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, neutralLutTexture ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
              1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -417,6 +418,7 @@ struct TonemapEngine::Impl {
             pipelineLayoutInfo.pPushConstantRanges = &rawPush;
         } else if (videoMonitorOutput) {
             rawPush.size = 3 * sizeof(uint32_t);
+            if (videoYuv(outputFormat)) rawPush.size += sizeof(VideoYuvLayout);
             pipelineLayoutInfo.pushConstantRangeCount = 1;
             pipelineLayoutInfo.pPushConstantRanges = &rawPush;
         }
@@ -427,7 +429,8 @@ struct TonemapEngine::Impl {
         std::vector<VkDescriptorPoolSize> poolSizes{
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ((rawVideoInput || videoMonitorOutput) ? 3u : 2u) * frameSlotCount},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameSlotCount},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ((rawVideoInput ? 4u : 5u) - (neutralLutTexture ? 1u : 0u) - (userLutTexture ? 1u : 0u)) * frameSlotCount},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ((rawVideoInput ? 4u : 5u) + (videoYuv(outputFormat) ? 1u : 0u) -
+                (neutralLutTexture ? 1u : 0u) - (userLutTexture ? 1u : 0u)) * frameSlotCount},
         };
         if (neutralLutTexture) poolSizes.push_back({VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             (1u + (userLutTexture ? lut::kMaxGpuLutStages : 0u)) * frameSlotCount});
@@ -1154,8 +1157,11 @@ bool TonemapEngine::validateCreateInfo(const TonemapCreateInfo& createInfo, cons
     if (createInfo.outputFormat != VK_FORMAT_R8G8B8A8_UNORM &&
         createInfo.outputFormat != VK_FORMAT_R16G16B16A16_SFLOAT &&
         createInfo.outputFormat != VK_FORMAT_R32G32B32A32_SFLOAT &&
-        !(createInfo.videoMonitorOutput && createInfo.outputFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32))
-        return fail("TonemapEngine: output format must be RGBA8, RGBA16F, RGBA32F or video A2B10G10R10");
+        !(createInfo.videoMonitorOutput && (createInfo.outputFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                                             videoYuv(createInfo.outputFormat))))
+        return fail("TonemapEngine: unsupported output format");
+    if (videoYuv(createInfo.outputFormat) && (createInfo.workgroupSizeX != 8 || createInfo.workgroupSizeY != 8))
+        return fail("TonemapEngine: video YUV requires 8x8 workgroups");
     if (createInfo.rawVideoInput && (createInfo.outputFormat != VK_FORMAT_R16G16B16A16_SFLOAT ||
                                      createInfo.workgroupSizeX != 8 || createInfo.workgroupSizeY != 8))
         return fail("TonemapEngine: fused RAW video requires RGBA16F and 8x8 workgroups");
@@ -1171,7 +1177,7 @@ bool TonemapEngine::validateCreateInfo(const TonemapCreateInfo& createInfo, cons
         return fail("TonemapEngine: workgroup exceeds device limits");
     if (!supportsStorageImage(createInfo.context.physicalDevice, VK_FORMAT_R16G16B16A16_SFLOAT))
         return fail("TonemapEngine: RGBA16F storage images are unsupported");
-    if (!supportsStorageImage(createInfo.context.physicalDevice, createInfo.outputFormat))
+    if (!videoYuv(createInfo.outputFormat) && !supportsStorageImage(createInfo.context.physicalDevice, createInfo.outputFormat))
         return fail("TonemapEngine: output storage image format is unsupported");
     constexpr VkDeviceSize kNeutralLutBytes = sizeof(float) * rawr_neutral_technical::kFloatCount;
     if (properties.limits.maxStorageBufferRange < kNeutralLutBytes)
@@ -1187,11 +1193,15 @@ bool TonemapEngine::validateRecordInfo(const TonemapRecordInfo& recordInfo, uint
     };
     if (reason) *reason = nullptr;
     if (!recordInfo.commandBuffer) return fail("TonemapEngine: command buffer is null");
-    if (!recordInfo.input.view || !recordInfo.output.view)
+    const bool yuv = videoYuv(recordInfo.output.format);
+    if (!recordInfo.input.view || (!yuv && !recordInfo.output.view))
         return fail("TonemapEngine: input/output image view is null");
+    if (yuv && (!recordInfo.yuv.buffer || !recordInfo.yuv.layout.fits(recordInfo.output.format,
+                recordInfo.output.width, recordInfo.output.height, recordInfo.yuv.bytes)))
+        return fail("TonemapEngine: invalid video encoder buffer");
     if (recordInfo.input.format != VK_FORMAT_R16G16B16A16_SFLOAT)
         return fail("TonemapEngine: input must be VK_FORMAT_R16G16B16A16_SFLOAT");
-    if (recordInfo.output.format != VK_FORMAT_R8G8B8A8_UNORM &&
+    if (!yuv && recordInfo.output.format != VK_FORMAT_R8G8B8A8_UNORM &&
         recordInfo.output.format != VK_FORMAT_R16G16B16A16_SFLOAT &&
         recordInfo.output.format != VK_FORMAT_R32G32B32A32_SFLOAT &&
         recordInfo.output.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
@@ -1223,11 +1233,13 @@ void TonemapEngine::record(const TonemapRecordInfo& recordInfo) {
         throw std::invalid_argument(reason ? reason : "TonemapEngine: invalid record info");
     if (recordInfo.output.format != impl_->outputFormat)
         throw std::invalid_argument("TonemapEngine: output format differs from shader variant");
+    const bool halfMonitor = recordInfo.monitor.width * 2 == recordInfo.output.width &&
+                             recordInfo.monitor.height * 2 == recordInfo.output.height;
     if (impl_->videoMonitorOutput && (!recordInfo.monitor.view ||
         recordInfo.monitor.format != VK_FORMAT_R8G8B8A8_UNORM ||
         recordInfo.monitor.layout != VK_IMAGE_LAYOUT_GENERAL ||
-        recordInfo.monitor.width != recordInfo.output.width ||
-        recordInfo.monitor.height != recordInfo.output.height))
+        (!halfMonitor && (recordInfo.monitor.width != recordInfo.output.width ||
+                          recordInfo.monitor.height != recordInfo.output.height))))
         throw std::invalid_argument("TonemapEngine: invalid linear video monitor");
 
     GpuParameters parameters =
@@ -1279,6 +1291,12 @@ void TonemapEngine::record(const TonemapRecordInfo& recordInfo) {
     writes[1].descriptorCount = 1;
     writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[1].pImageInfo = &outputDescriptor;
+    const VkDescriptorBufferInfo encoder{recordInfo.yuv.buffer, 0, recordInfo.yuv.bytes};
+    if (videoYuv(impl_->outputFormat)) {
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pImageInfo = nullptr;
+        writes[1].pBufferInfo = &encoder;
+    }
     VkDescriptorImageInfo monitorDescriptor{};
     if (impl_->videoMonitorOutput) {
         monitorDescriptor.imageView = recordInfo.monitor.view;
@@ -1300,11 +1318,12 @@ void TonemapEngine::record(const TonemapRecordInfo& recordInfo) {
         struct {
             uint32_t monitorEnabled;
             float highlightCompression, highlightExposureGain;
-        } push{recordInfo.monitorEnabled ? 1u : 0u, recordInfo.highlightCompression,
-               recordInfo.highlightExposureGain};
-        static_assert(sizeof(push) == 12);
+            VideoYuvLayout yuv;
+        } push{recordInfo.monitorEnabled ? (halfMonitor ? 2u : 1u) : 0u, recordInfo.highlightCompression,
+               recordInfo.highlightExposureGain, recordInfo.yuv.layout};
+        static_assert(sizeof(push) == 28);
         vkCmdPushConstants(recordInfo.commandBuffer, impl_->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-                           0, sizeof(push), &push);
+                           0, videoYuv(impl_->outputFormat) ? sizeof(push) : 12, &push);
     }
     vkCmdDispatch(recordInfo.commandBuffer,
                   (recordInfo.output.width + impl_->workgroupSizeX - 1) / impl_->workgroupSizeX,

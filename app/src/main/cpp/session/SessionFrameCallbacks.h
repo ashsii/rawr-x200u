@@ -1,5 +1,6 @@
 #pragma once
 #include "color/AutoKeyExposure.h"
+#include "color/FlickerDetector.h"
 #include "color/RawrAutoExposure.h"
 
 #include <mutex>
@@ -18,6 +19,7 @@ class SessionFrameCallbacks final : public pipeline::FrameLifecyclePort,
     void postDiagnostic(const std::string& line) override;
     void observePreviewBlackFloor(const metadata::FrameMetadataSnapshot& frame,
                                    const std::optional<std::array<float, 4>>& floor) override;
+    void observeRawMaximum(uint64_t generation, uint16_t maximum) override;
     void postAudit(const std::string& line) override;
     void notifySwapchainOutOfDate() override;
     void finalizeDetachedStill() override;
@@ -80,11 +82,14 @@ class SessionFrameCallbacks final : public pipeline::FrameLifecyclePort,
     mutable std::mutex rawrAeMutex_;
     rawrcam::color::rawr_ae::Controller rawrAe_;
     std::uint64_t rawrAeCameraGeneration_ = 0;
+    // Auto anti-flicker: whether the lights need it (updateRawrAe).
+    rawrcam::color::rawr_ae::FlickerDetector flicker_;
     bool rawrAeEngaged() const;
     // WB sampler: turns the measured sample into a Manual WB request.
     void updateWbPick(const image_scopes::SceneExposureStatsData* stats);
     void updateRawrAe(const image_scopes::SceneExposureStatsData* stats, float clipLuma,
-                      const rawrcam::metadata::FrameMetadataSnapshot& metadata, std::uint64_t timestampNs);
+                      const rawrcam::metadata::FrameMetadataSnapshot& metadata, std::uint64_t timestampNs,
+                      bool recording);
 };
 
 }  // namespace rawrcam::session

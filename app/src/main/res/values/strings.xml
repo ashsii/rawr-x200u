@@ -1,5 +1,8 @@
 <resources>
     <string name="app_name">Rawr</string>
+    <string name="camera_button_service">Rawr camera button</string>
+    <string name="camera_button_blocked">Android blocked opening Rawr. Check background launch permissions.</string>
+    <string name="camera_button_description">Press the camera button once to open Rawr from other apps. Android sends hardware key events to this service. Rawr checks for the camera button or your saved shutter key locally. It does not read the screen, log keystrokes or send data.</string>
     <string name="settings_title">Settings</string>
     <string name="notif_photo_processing_name">Photo processing</string>
     <string name="notif_photo_processing_desc">Finishing your queued captures</string>

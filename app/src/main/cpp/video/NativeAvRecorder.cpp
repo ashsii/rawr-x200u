@@ -14,6 +14,7 @@
 #include <stdexcept>
 
 #include "video/Mp4MetadataPatcher.h"
+#include "video/VideoCadence.h"
 
 namespace rawrcam::video {
 namespace {
@@ -45,8 +46,8 @@ bool NativeAvRecorder::supportsTimestampPolicy(TimestampPolicy policy) noexcept 
 
 NativeAvRecorder::NativeAvRecorder(int outputFd, Settings settings) : outputFd_(outputFd), settings_(settings) {
     if (outputFd_ < 0 || settings_.width <= 0 || settings_.height <= 0 || (settings_.width & 1) != 0 ||
-        (settings_.height & 1) != 0 || (settings_.fps != 24 && settings_.fps != 30) || settings_.bitrate < 1'000'000 ||
-        settings_.bitrate > 400'000'000 || settings_.intraFrames < 1 || settings_.intraFrames > 60 ||
+        (settings_.height & 1) != 0 || !validVideoCadence(settings_.fps, settings_.intraFrames) ||
+        settings_.bitrate < 1'000'000 || settings_.bitrate > 400'000'000 ||
         settings_.rotationDegrees % 90 != 0 || settings_.bitrateMode < -1 || settings_.bitrateMode > 2 ||
         settings_.maxBFrames < -1 || settings_.maxBFrames > 4 ||
         (settings_.audioChannels != 1 && settings_.audioChannels != 2) || settings_.audioBitrate < 64'000 ||
@@ -92,8 +93,8 @@ void NativeAvRecorder::configureVideo() {
         // omit it when left at the automatic default.
         const int maxBFrames = settings_.intraFrames <= 1 ? 0 : settings_.maxBFrames;
         if (maxBFrames >= 0) AMediaFormat_setInt32(format, "max-bframes", maxBFrames);
-        // Preserve the encoder's BT.709 RGB-to-YCbCr conversion. LOG signalling
-        // is rewritten after encoding, without changing the encoded samples.
+        // Direct YUV uses the same BT.709 limited range as the encoder's RGB
+        // conversion. LOG signalling is rewritten without changing samples.
         AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_STANDARD, 1);
         AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_TRANSFER, 3);
         AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_RANGE, 2);
@@ -331,15 +332,10 @@ void NativeAvRecorder::drainVideo() noexcept {
                     // burst, catch-up, jitter, B-frame reorder) cannot produce a
                     // bogus MediaInfo max (e.g. 200fps on a 24fps recording).
                     // Gaps survive as multiples of the frame duration.
-                    int64_t snappedPtsUs = bootPtsUs;
-                    if (firstVideoPtsUs_ >= 0 && settings_.fps > 0) {
-                        const int64_t frameDurUs = 1'000'000LL / settings_.fps;
-                        const int64_t slots = static_cast<int64_t>(std::llround(
-                            static_cast<double>(bootPtsUs - firstVideoPtsUs_) / static_cast<double>(frameDurUs)));
-                        snappedPtsUs = firstVideoPtsUs_ + std::max<int64_t>(0, slots) * frameDurUs;
-                        if (lastSnappedVideoPtsUs_ >= 0 && snappedPtsUs <= lastSnappedVideoPtsUs_)
-                            snappedPtsUs = lastSnappedVideoPtsUs_ + frameDurUs;
-                    }
+                    const int64_t originUs = firstVideoPtsUs_ >= 0 ? firstVideoPtsUs_ : bootPtsUs;
+                    const int64_t previousSlot = lastVideoSlot_;
+                    const int64_t snappedPtsUs =
+                        originUs + snapVideoElapsedUs(bootPtsUs - originUs, settings_.fps, lastVideoSlot_);
                     writeSample(Track::Video, data, capacity, info, snappedPtsUs);
                     const auto frameType = frameTypes_.classify(data + info.offset, static_cast<size_t>(info.size));
                     std::lock_guard<std::mutex> lock(statsMutex_);
@@ -355,19 +351,10 @@ void NativeAvRecorder::drainVideo() noexcept {
                         }
                     }
                     ++framesSinceI_;
-                    if (lastVideoPtsUs_ >= 0 && bootPtsUs > lastVideoPtsUs_) {
-                        const int64_t deltaUs = bootPtsUs - lastVideoPtsUs_;
-                        const int64_t missed = static_cast<int64_t>(std::llround(static_cast<double>(deltaUs) *
-                                                                                 settings_.fps / 1'000'000.0)) -
-                                               1;
-                        if (missed > 0) encodedFrameGaps_ += static_cast<uint64_t>(missed);
-                    }
-                    if (firstVideoPtsUs_ < 0) {
-                        firstVideoPtsUs_ = bootPtsUs;
-                        snappedPtsUs = bootPtsUs;
-                    }
+                    // Count gaps on the actual file grid.
+                    if (previousSlot >= 0) encodedFrameGaps_ += lastVideoSlot_ - previousSlot - 1;
+                    if (firstVideoPtsUs_ < 0) firstVideoPtsUs_ = bootPtsUs;
                     lastVideoPtsUs_ = bootPtsUs;
-                    lastSnappedVideoPtsUs_ = snappedPtsUs;
                     recentVideoPtsUs_.push_back(snappedPtsUs);
                     while (recentVideoPtsUs_.size() > 2 && recentVideoPtsUs_.front() < snappedPtsUs - 5'000'000)
                         recentVideoPtsUs_.pop_front();
@@ -554,6 +541,13 @@ bool NativeAvRecorder::stop() noexcept {
         if (status != AMEDIA_OK) setFailure("signal HEVC EOS failed: " + std::to_string(status));
     }
     if (videoThread_.joinable()) videoThread_.join();
+    if (settings_.fps > 30) {
+        const double fps = encodedFrames_ > 1 && lastVideoPtsUs_ > firstVideoPtsUs_
+                               ? (encodedFrames_ - 1) * 1'000'000.0 / double(lastVideoPtsUs_ - firstVideoPtsUs_) : 0;
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "VIDEO_%d_ENCODED %dx%d frames=%llu fps=%.2f gaps=%llu", settings_.fps, settings_.width,
+                            settings_.height, (unsigned long long)encodedFrames_, fps, (unsigned long long)encodedFrameGaps_);
+    }
     bool finalized = false;
     {
         std::lock_guard<std::mutex> lock(muxerMutex_);

@@ -12,6 +12,8 @@
 
 #include "raw_highlight/Coloropp.hpp"
 #include "tonemap_video_linear.h"
+#include "tonemap_video_nv12.h"
+#include "tonemap_video_p010.h"
 #include "tonemap_video_rgb10a2.h"
 #include "tonemap_video_rgba8.h"
 #include "tonemap_video_linear_path.h"
@@ -44,15 +46,19 @@ std::unique_ptr<tonemap::TonemapEngine> makeTonemap(rawrcam::vulkan::VulkanConte
     // Promote only the device/path that passed repeated GPU timing gates.
     // Custom LUT chains retain buffer storage: texture variants regressed in
     // the four-stage test. Other GPUs still receive the matrix optimization.
-    const bool useTexture = !renderLut && context.gpuName() == "Adreno (TM) 840" &&
+    const bool useTexture = !tonemap::videoYuv(format) && !renderLut && context.gpuName() == "Adreno (TM) 840" &&
         tonemap::TonemapEngine::supportsNeutralLutTexture(context.physicalDevice());
     // Look engine: one pipeline per render path (the unused paths cost ~2x on Adreno 840); other engines keep the
     // generic video shader exactly as before.
     const bool lookEngine = renderLut && renderLut->lookStage;
-    tone.specializeRenderPath = lookEngine;
+    tone.specializeRenderPath = lookEngine || tonemap::videoYuv(format);
     auto selectShader = [&](bool texture) {
         tone.neutralLutTexture = texture;
-        if (lookEngine) {
+        if (tonemap::videoYuv(format)) {
+            const bool nv12 = format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+            tone.shaderSpirv = reinterpret_cast<const uint32_t*>(nv12 ? tonemap_video_nv12_spv : tonemap_video_p010_spv);
+            tone.shaderSpirvBytes = nv12 ? tonemap_video_nv12_spv_size : tonemap_video_p010_spv_size;
+        } else if (lookEngine) {
             if (format == VK_FORMAT_R8G8B8A8_UNORM) {
                 tone.shaderSpirv = reinterpret_cast<const uint32_t*>(tonemap_video_rgba8_path_spv);
                 tone.shaderSpirvBytes = tonemap_video_rgba8_path_spv_size;
@@ -144,8 +150,9 @@ VideoProcessingResources::Prepared VideoProcessingResources::prepare(rawrcam::vu
     Prepared out;
     out.key = key;
     out.device = context.device();
+    const auto monitor = key.monitorExtent();
     for (auto& image : out.monitor)
-        image = rawrcam::vulkan::createOwnedImage(context.physicalDevice(), context.device(), key.width, key.height,
+        image = rawrcam::vulkan::createOwnedImage(context.physicalDevice(), context.device(), monitor.width, monitor.height,
                                                   VK_FORMAT_R8G8B8A8_UNORM,
                                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     out.dummyMonitor = rawrcam::vulkan::createOwnedImage(context.physicalDevice(), context.device(), 1, 1,

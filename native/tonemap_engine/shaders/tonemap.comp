@@ -17,6 +17,9 @@ layout(local_size_x = LOCAL_X, local_size_y = LOCAL_Y, local_size_z = 1) in;
 #ifndef RAWR_TONEMAP_VIDEO_MONITOR
 #define RAWR_TONEMAP_VIDEO_MONITOR 0
 #endif
+#ifndef RAWR_TONEMAP_VIDEO_YUV
+#define RAWR_TONEMAP_VIDEO_YUV 0
+#endif
 #if RAWR_TONEMAP_RAW_INPUT
 #define VIDEO_RAW_IMAGE_BINDING 0
 #define VIDEO_RAW_BUFFER_BINDING 5
@@ -33,6 +36,9 @@ layout(push_constant) uniform VideoMonitorParams {
     uint monitorEnabled;
     float highlightCompression;
     float highlightExposureGain;
+#if RAWR_TONEMAP_VIDEO_YUV
+    uint yStrideWords, cOffsetWords, cStrideWords, swapUV;
+#endif
 } videoMonitor;
 
 float highlightFactor(float level) {
@@ -72,7 +78,9 @@ vec3 applyHighlightTone(vec3 value) {
 #ifndef RAWR_TONEMAP_OUTPUT_RGBA32F
 #define RAWR_TONEMAP_OUTPUT_RGBA32F 0
 #endif
-#if RAWR_TONEMAP_OUTPUT_RGBA32F
+#if RAWR_TONEMAP_VIDEO_YUV
+#include "video_yuv.glsl"
+#elif RAWR_TONEMAP_OUTPUT_RGBA32F
 layout(binding = 1, rgba32f) uniform writeonly image2D outputImage;
 #elif RAWR_TONEMAP_OUTPUT_RGBA16F
 layout(binding = 1, rgba16f) uniform writeonly image2D outputImage;
@@ -515,7 +523,12 @@ void main() {
     videoLoadTile();
 #endif
     uvec2 up = gl_GlobalInvocationID.xy;
+#if RAWR_TONEMAP_VIDEO_YUV
+    // All lanes must reach the pack barrier, including partial crop tiles.
+    up = min(up, P.extent.xy - 1u);
+#else
     if (up.x >= P.extent.x || up.y >= P.extent.y) return;
+#endif
     ivec2 p = ivec2(up);
 
     // Center crop in the already Bayer-aware reduced linear image. The
@@ -717,12 +730,30 @@ void main() {
 #elif !RAWR_TONEMAP_OUTPUT_RGBA16F && !RAWR_TONEMAP_OUTPUT_RGBA32F
     encoded = clamp(encoded + vec3(outputDither(up)), 0.0, 1.0);
 #endif
+#if RAWR_TONEMAP_VIDEO_YUV
+    writeVideoYuv(P.extent.xy, encoded);
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, P.extent.xy))) return;
+#else
     imageStore(outputImage, p, vec4(encoded, 1.0));
+#endif
 #if RAWR_TONEMAP_RAW_INPUT
     if (pc.monitorEnabled != 0u)
         imageStore(monitorImage, p, vec4(clamp(encoded + vec3(outputDither(up)), 0.0, 1.0), 1.0));
 #elif RAWR_TONEMAP_VIDEO_MONITOR
-    if (videoMonitor.monitorEnabled != 0u)
+    if (videoMonitor.monitorEnabled == 2u) {
+        if (((p.x | p.y) & 1) != 0) return;
+#if RAWR_TONEMAP_VIDEO_YUV
+        // The YUV pack already synchronized this 2x2 tile. Box-filter the
+        // viewfinder here without another full-resolution texture pass.
+        uint i = gl_LocalInvocationIndex;
+        float y = (yuvTile[i].x + yuvTile[i+1].x + yuvTile[i+8].x + yuvTile[i+9].x) * 0.25;
+        vec2 uv = chroma(i);
+        if (videoMonitor.swapUV != 0u) uv = uv.yx;
+        encoded = vec3(y + 1.5748 * uv.y, y - 0.187324 * uv.x - 0.468124 * uv.y, y + 1.8556 * uv.x);
+#endif
+        imageStore(monitorImage, p / 2, vec4(clamp(encoded + vec3(outputDither(up)), 0.0, 1.0), 1.0));
+    } else if (videoMonitor.monitorEnabled == 1u) {
         imageStore(monitorImage, p, vec4(clamp(encoded + vec3(outputDither(up)), 0.0, 1.0), 1.0));
+    }
 #endif
 }

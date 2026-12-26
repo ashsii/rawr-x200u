@@ -31,7 +31,9 @@ enum SetKind : std::uint32_t {
     SceneReduce
 };
 constexpr VkDeviceSize kExposureScratchBytes = 16ull * 260ull * 4ull;
-constexpr VkDeviceSize kSceneScratchBytes = 16ull * (3ull * kSceneExposureBins + 12ull) * 4ull;
+// 16 partitions: bins, counters, then a log sum and a count for each of their row groups.
+constexpr VkDeviceSize kSceneScratchBytes =
+    16ull * (3ull * kSceneExposureBins + 12ull + 2ull * (kSceneRowGroups / 16u)) * 4ull;
 constexpr VkDeviceSize kVecScratchBytes = static_cast<VkDeviceSize>(detail::kVectorScratchBytes);
 constexpr std::uint32_t kMaxDisplayWidth = (std::numeric_limits<std::uint32_t>::max() - 511u) / 512u;
 constexpr std::uint32_t kMaxDisplayHeight = std::numeric_limits<std::uint32_t>::max() / 64u;

@@ -119,8 +119,16 @@ SceneExposureStatsData measureSceneExposure(RgbaF32ImageView im, const float lum
         fx0 = lo(focus[0]), fy0 = lo(focus[1]), fx1 = hi(focus[2]), fy1 = hi(focus[3]);
     }
     const std::uint32_t blocksX = (im.width + block - 1u) / block, blocksY = (im.height + block - 1u) / block;
+    const auto logStep = [](float ev) {
+        return std::uint32_t(
+            std::clamp((ev - kSceneFrameLogMinEv) * kSceneFrameLogScale + 0.5f, 0.0f, float(kSceneFrameLogMax)));
+    };
+    const std::uint32_t rowFloor = clipLuma > 0.0f ? logStep(std::log2(clipLuma) - kSceneRowFloorEv) : 0u;
+    std::uint64_t rowSum[kSceneRowGroups]{}, rowCount[kSceneRowGroups]{};
     for (std::uint32_t by = 0; by < blocksY; ++by) {
         const std::uint32_t y0 = by * block, validH = std::min(block, im.height - y0);
+        // Group g holds the block rows from g * blocksY / groups on.
+        const std::uint32_t group = ((by + 1u) * kSceneRowGroups - 1u) / blocksY;
         for (std::uint32_t bx = 0; bx < blocksX; ++bx) {
             const std::uint32_t x0 = bx * block, validW = std::min(block, im.width - x0);
             const std::uint32_t lane = hash2(bx, by) % (validW * validH);
@@ -141,10 +149,11 @@ SceneExposureStatsData measureSceneExposure(RgbaF32ImageView im, const float lum
                 out.channelBins[peak >= kSceneChannelClip ? kSceneExposureBins - 1u : sceneExposureBin(peak)] += w;
             }
             const float frameLuma = clipped ? clipLuma : luma;
-            const float frameLog =
-                frameLuma > 0.0f ? (std::log2(frameLuma) - kSceneFrameLogMinEv) * kSceneFrameLogScale : 0.0f;
-            out.frameLogSum += std::uint32_t(std::clamp(frameLog + 0.5f, 0.0f, float(kSceneFrameLogMax)));
+            const std::uint32_t frameLog = frameLuma > 0.0f ? logStep(std::log2(frameLuma)) : 0u;
+            out.frameLogSum += frameLog;
             ++out.frameSamples;
+            rowSum[group] += std::max(frameLog, rowFloor);
+            ++rowCount[group];
             if (focusOn) {
                 const std::uint32_t sx = 255u * x / im.width, sy = 255u * y / im.height;
                 if (sx >= fx0 && sx < fx1 && sy >= fy0 && sy < fy1) {
@@ -157,6 +166,10 @@ SceneExposureStatsData measureSceneExposure(RgbaF32ImageView im, const float lum
             if (clipped) out.clippedWeight += w;
         }
     }
+    for (std::uint32_t g = 0; g < kSceneRowGroups; ++g)
+        out.rowLogEv[g] = rowCount[g] ? float(double(rowSum[g]) / double(rowCount[g]) / double(kSceneFrameLogScale)) +
+                                            kSceneFrameLogMinEv
+                                      : kSceneFrameLogMinEv;
     return out;
 }
 

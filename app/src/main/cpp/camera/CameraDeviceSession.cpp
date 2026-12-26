@@ -264,6 +264,7 @@ std::optional<LensRoute> CameraDeviceSession::select(const LensRoute& requested,
     parsed->photoBufferCount = route.photoBufferCount;
     parsed->photoStream = route.photoStream.has_value();
     parsed->guardStillExposure = requiresStillExposureGuard(route);
+    parsed->expects14Bit = route.expects14Bit;
     parsed->cfaBlock = route.sensorLayoutBlock;
     parsed->photoCfaBlock = route.photoSensorLayoutBlock;
     parsed->cropLeft = route.cropLeft;
@@ -374,6 +375,17 @@ std::optional<LensRoute> CameraDeviceSession::select(const LensRoute& requested,
 
     return route;
 }
+std::optional<std::vector<vivo_dcg14::SensorMode>> CameraDeviceSession::sensorModes(const std::string& cameraId) const {
+    ACameraMetadata* chars = nullptr;
+    if (!ok(ACameraManager_getCameraCharacteristics(manager_, cameraId.c_str(), &chars)) || !chars) return std::nullopt;
+    std::optional<std::vector<vivo_dcg14::SensorMode>> modes;
+    ACameraMetadata_const_entry e{};
+    if (const auto tag = resolveMetadataTagByNameCompat(chars, cameraId.c_str(), vivo_dcg14::kSensorModeTableTag, nullptr);
+        tag && ACameraMetadata_getConstEntry(chars, *tag, &e) == ACAMERA_OK && e.type == ACAMERA_TYPE_INT32)
+        modes = vivo_dcg14::parseSensorModeTable(e.data.i32, e.count);
+    ACameraMetadata_free(chars);
+    return modes;
+}
 CameraControlState CameraDeviceSession::initialControls(const LensRoute& route) const {
     return readInitialCameraControlState(characteristics_, route, generation_);
 }
@@ -398,6 +410,7 @@ bool CameraDeviceSession::open(const LensRoute& route, CameraCallbacks& callback
                                const std::function<bool()>& stillCurrent) {
     const auto deadline = std::chrono::steady_clock::now() + kOpenBudget;
     lastOpenReused_ = false;
+    lastOpenGateRefused_ = false;
     if (deviceKept_) {
         const bool reuse = device_ && keptCameraId_ == route.cameraId && heldGate_ == route.vendorGate &&
                            effectiveCameraApi(route) != CameraApi::Java;
@@ -434,6 +447,7 @@ bool CameraDeviceSession::open(const LensRoute& route, CameraCallbacks& callback
         if (!acquireVendorCameraGate(route.vendorGate, &gateError)) {
             diag("CAMERA_NDK_VENDOR_GATE_REFUSED gate=" + route.vendorGate + " cameraId=" + route.cameraId +
                  " reason=" + gateError);
+            lastOpenGateRefused_ = true;
             return false;
         }
         heldGate_ = route.vendorGate;

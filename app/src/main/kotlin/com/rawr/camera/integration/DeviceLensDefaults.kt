@@ -22,8 +22,12 @@ object DeviceLensDefaults {
         }
     }
 
-    val lenses: List<LensProfile> by lazy {
+    private val builtIn by lazy {
         val raw = NativePreviewEngine().builtInCameraProfile()
-        BundledDcpProfiles.defaults(JSONObject(raw).optString("id"), LensProfileCodec.decode(raw).orEmpty())
+        val id = JSONObject(raw).optString("id")
+        id to BundledDcpProfiles.defaults(id, LensProfileCodec.decode(raw).orEmpty())
     }
+
+    val profileId: String get() = builtIn.first
+    val lenses: List<LensProfile> get() = builtIn.second
 }

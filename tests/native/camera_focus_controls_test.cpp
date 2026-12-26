@@ -309,6 +309,7 @@ void spotMeteringOwnership() {
 
 void sharedRequestCadence() {
     auto state = controls();
+    state.capabilities.halShutterPrioritySupported = true;
     assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{15, 30}));
     state.autoMinFps = 30;
     assert(!cameraTargetFpsRange(state, false));
@@ -354,6 +355,117 @@ void sharedRequestCadence() {
     assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{15, 30}));
 }
 
+void highRateVideoCadence() {
+    auto state = controls();
+    state.videoPreviewFps = 60;
+    auto& caps = state.capabilities;
+    caps.aeTargetFpsRanges = {{15, 30}, {30, 30}};
+    state.videoMode = true;
+    assert(!cameraSupportsFixedFps(caps, 60));
+    assert(!cameraCanTryVideoFps(caps, 60, false));
+    assert(cameraCanTryVideoFps(caps, 60, true));
+    assert(cameraVideoHint(caps, 60, true) == 60);
+    assert(!cameraVideoHint(caps, 30, true));
+    assert(!cameraVideoHint(caps, 60, false));
+    assert(!cameraCanTryVideoFps(caps, 48, true) && !cameraVideoHint(caps, 48, true));  // No longer offered.
+    state.recordingFps = 60;
+    state.unlistedVideoFps = cameraVideoHint(caps, 60, true);
+    assert(cameraTryVideoRecordIntent(state));
+    state.rawrAeActive = true;
+    assert(!cameraTryVideoRecordIntent(state));
+    caps.frontFacing = true;
+    assert(cameraTryVideoRecordIntent(state));
+    state.rawrAeActive = false;
+    caps.frontFacing = false;
+    assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{60, 60}));
+    assert(cameraVideoFramePeriodNs(state, false) == 16'666'666);
+    assert(cameraVideoExposureMaxNs(state, false) == 16'466'666);  // The frame duration keeps the full period.
+    state.unlistedVideoFps = 0;
+    state.recordingFps = 0;
+    caps.manualExposureSupported = true;
+    assert(cameraCanTryVideoFps(caps, 60, false));
+    assert(!cameraCanTryVideoFps(caps, 24, true));
+    assert(!cameraTargetFpsRange(state, false));
+    state.recordingFps = 60;
+    assert(!cameraTargetFpsRange(state, true));
+    state.unlistedVideoFps = 60;
+    assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{60, 60}));
+    state.recordingFps = 0;
+    assert(!cameraTargetFpsRange(state, false));
+    state.unlistedVideoFps = 0;
+
+    caps.aeTargetFpsRanges.push_back({30, 60});
+    caps.aeTargetFpsRanges.push_back({15, 60});
+    assert(!cameraSupportsFixedFps(caps, 60));
+    assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{30, 60}));
+    state.recordingFps = 60;
+    assert(cameraTargetFpsRange(state, true) == (std::array<int32_t, 2>{30, 60}));
+    state.recordingFps = 0;
+
+    caps.aeTargetFpsRanges.push_back({60, 60});
+    assert(!cameraVideoHint(caps, 60, true));
+    assert(cameraSupportsFixedFps(caps, 60));
+    const std::array<int32_t, 2> fast{60, 60};
+    for (auto mode : {ExposureControlMode::Auto, ExposureControlMode::Manual,
+                      ExposureControlMode::IsoPriority, ExposureControlMode::ShutterPriority}) {
+        state.exposureMode = mode;
+        for (int recording : {0, 60, 0}) {
+            state.recordingFps = recording;
+            const auto request = CameraRequestProvenance::from(state, 1);
+            assert(request.targetFpsMin == 60 && request.targetFpsMax == 60);
+            assert(cameraTargetFpsRange(state, false) == fast);
+        }
+    }
+    state.exposureMode = ExposureControlMode::Auto;
+    state.videoMode = false;
+    assert(cameraVideoFramePeriodNs(state, true) == 0);
+    assert(cameraVideoExposureMaxNs(state, true) == 0);
+    assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{15, 30}));
+    state.videoMode = true;
+    caps.frameRate = 30;
+    assert(cameraVideoFramePeriodNs(state, false) == 0);
+    assert(!cameraSupportsFixedFps(caps, 60));
+    assert(!cameraCanTryVideoFps(caps, 60, true));
+    assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{30, 30}));
+    caps.frameRate = 0;
+    caps.exposureTimeMinNs = 17'000'000;
+    assert(!cameraSupportsFixedFps(caps, 60));
+    assert(!cameraCanTryVideoFps(caps, 60, true));
+}
+
+void verifySensorClock() {
+    for (uint64_t period : {16'666'667ULL, 20'000'000ULL, 20'833'333ULL, 33'330'677ULL}) {
+        CameraVideoRateProbe rate;
+        for (int i = 1; i <= 6; ++i) rate.observe(1, i * period);
+        assert(rate.locked() == (period < 17'000'000));
+    }
+    // Long first transition followed by the 14/35 mm and 85 mm periods
+    // from the V2454DA diagnostic bundle.
+    for (uint64_t period : {16'666'667ULL, 16'668'541ULL}) {
+        CameraVideoRateProbe lens;
+        uint64_t time = 1'000'000'000;
+        lens.observe(1, time);
+        lens.observe(1, time += 33'333'333);
+        for (int i = 0; i < 3; ++i) lens.observe(1, time += period);
+        assert(lens.locked());
+    }
+    CameraVideoRateProbe probe;
+    probe.firstSerial = 10;
+    for (int i = 1; i <= 6; ++i) probe.observe(9, i * 16'666'667ULL);
+    assert(probe.intervals == 0 && !probe.locked());
+    uint64_t now = 1'000'000'000;
+    for (int i = 0; i < 10; ++i) probe.observe(10, now += 33'333'333);
+    assert(!probe.locked());
+    for (int i = 0; i < 5; ++i) probe.observe(11, now += 20'000'000);
+    assert(!probe.locked());
+    probe.observe(12, now += 16'683'333);
+    probe.observe(12, now);
+    probe.observe(13, now += 16'683'333);
+    assert(!probe.locked());
+    probe.observe(14, now += 16'683'333);
+    assert(probe.locked());
+}
+
 int main() {
     regionGeometry();
     modeAndManualFocus();
@@ -366,5 +478,7 @@ int main() {
     smallEyeMotionAndSwitch();
     spotMeteringOwnership();
     sharedRequestCadence();
+    highRateVideoCadence();
+    verifySensorClock();
     std::cout << "CAMERA_FOCUS_CONTROLS_PASS\n";
 }

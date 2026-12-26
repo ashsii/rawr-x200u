@@ -7,7 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 helper, patch, ffmpeg, ffprobe, build = sys.argv[1:]
 def run(*args, **environment):
@@ -132,7 +132,7 @@ def media_signature(file):
     tracks = [body for kind, body in boxes(top[b'moov']) if kind == b'trak']
     return top[b'ftyp'], top[b'mdat'], tracks
 
-def check_capture_time(file, millis, offset):
+def check_capture_time(file, millis):
     movie = list(boxes(next(body for kind, body in boxes(file.read_bytes()) if kind == b'moov')))
     headers = [body for kind, body in movie if kind == b'mvhd']
     for kind, body in movie:
@@ -146,11 +146,10 @@ def check_capture_time(file, millis, offset):
         width = 8 if header[0] else 4
         assert int.from_bytes(header[4:4 + width], 'big') == expected
         assert int.from_bytes(header[4 + width:4 + 2 * width], 'big') == expected
-    local = datetime.fromtimestamp(millis // 1000, timezone(timedelta(minutes=offset)))
-    sign = '+' if offset >= 0 else '-'
-    hours, minutes = divmod(abs(offset), 60)
-    text = local.strftime('%Y-%m-%dT%H:%M:%S') + f'{sign}{hours:02d}{minutes:02d}'
-    assert gps_metadata(file)[1]['com.apple.quicktime.creationdate'] == text
+    utc = datetime.fromtimestamp(millis // 1000, timezone.utc)
+    text = utc.replace(microsecond=millis % 1000 * 1000).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    actual = gps_metadata(file)[1]['com.apple.quicktime.creationdate']
+    assert actual == text, (actual, text)
 
 with tempfile.TemporaryDirectory(prefix="mov-", dir=build) as directory:
     root = Path(directory)
@@ -239,16 +238,17 @@ with tempfile.TemporaryDirectory(prefix="mov-", dir=build) as directory:
         # The source MP4 trims AAC priming with an edit list; compare against the untrimmed ADTS packets.
         assert md5(out, 'a') == md5(adts, 'a'), name
         check_gps_output(out, 0)
-        millis, offset = (1_700_000_000_123, 345) if name == 'ip' else (2_240_611_200_123, -480)
+        # 2 pm in Sydney summer is 03:00 UTC, not 14:00 UTC (1 am local next day).
+        millis, offset = (1_797_908_400_123, 660) if name == 'ip' else (2_240_611_200_123, -480)
         run(*mux_args(out, 0), RAWR_TEST_CAPTURE_MILLIS=str(millis), RAWR_TEST_CAPTURE_OFFSET=str(offset))
         run(patch, out)  # Device metadata patcher must accept MovMuxer layout.
-        check_capture_time(out, millis, offset)
+        check_capture_time(out, millis)
         saved = probe(out, '-show_format')['format']
         assert saved['tags']['make'] == 'vivo' and saved['duration'] == info['format']['duration']
         assert md5(out, 'v') == md5(source, 'v'), name
         if name == 'ibbp':
             run(patch, out, '--log')
-            check_capture_time(out, millis, offset)
+            check_capture_time(out, millis)
         print(name, 'ok', len(units), 'frames', len(frames), 'AAC packets')
 
     # PCM in QuickTime: the muxed audio must be the exact input bytes, with the video unchanged.
@@ -277,9 +277,9 @@ with tempfile.TemporaryDirectory(prefix="mov-", dir=build) as directory:
         assert md5(out, 'v') == md5(source, 'v')
         assert gps_metadata(out) == ([], {}, [])
         check_gps_output(out, bits)
-        run(*mux_args(out, bits), RAWR_TEST_CAPTURE_MILLIS='1700000000123')
+        run(*mux_args(out, bits), RAWR_TEST_CAPTURE_MILLIS='1700000000123', RAWR_TEST_CAPTURE_OFFSET='660')
         run(patch, out)
-        check_capture_time(out, 1_700_000_000_123, 0)
+        check_capture_time(out, 1_700_000_000_123)
         assert run(ffmpeg, '-v', 'error', '-i', out, '-map', '0:a', '-c', 'copy', '-f', f's{bits}le', '-') == pcm
         print(f'pcm{bits} ok', len(blocks), 'blocks')
 
@@ -315,7 +315,7 @@ with tempfile.TemporaryDirectory(prefix="mov-", dir=build) as directory:
             index.write(struct.pack('<BI', 3, 21) + b'\x00')
         run(helper, '--recover', out, root/'index', TZ='UTC')
         run(patch, out, '--log')
-        check_capture_time(out, 1_700_000_000_123, 345)
+        check_capture_time(out, 1_700_000_000_123)
         check_gps(out, 'absent')
         run(ffmpeg, '-v', 'error', '-xerror', '-i', out, '-f', 'null', '-')
         print(f'crash{bits} ok: recovered {recovered}/{len(units)} frames, audio {float(audio["duration"]):.2f} s')

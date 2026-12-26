@@ -500,11 +500,10 @@ object CaptureTransitions {
     /**
      * V2 compact-button lock/auto mapping. Locks reuse the global [ExposureMode]
      * (no per-parameter flags): locking an auto axis moves into the matching
-     * priority/manual mode, unlocking returns toward Auto. Without that axis's
-     * Camera2 priority mode (pre-API-36 or HAL-unsupported), locking falls back
-     * to Manual (native seeds both axes from the live exposure) and unlocking
-     * Manual returns to Auto. Returns null when no mode change is needed or the
-     * target is not in [supported].
+     * priority/manual mode, unlocking returns toward Auto. Native reports both
+     * camera and app-metered priority modes. Without the matching priority,
+     * locking falls back to Manual (native seeds both axes from live exposure).
+     * Returns null when no mode change is needed or the target is not in [supported].
      */
     fun lockModeFor(
         parameter: ExposureParameter,

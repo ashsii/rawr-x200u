@@ -84,9 +84,12 @@ internal fun SettingsValues.withCapturePreferenceChanges(
     videoLogEnabled = if (before.videoLogEnabled != after.videoLogEnabled) after.videoLogEnabled else videoLogEnabled,
     videoEncoder = if (before.videoAspect != after.videoAspect) videoEncoder.copy(aspect = after.videoAspect) else videoEncoder,
     photoAspectId = if (before.photoAspect != after.photoAspect) after.photoAspect.id else photoAspectId,
-    videoFps = if (before.videoFps != after.videoFps) videoFpsOrDefault(after.videoFps) else videoFps,
+    videoFps = if (before.videoRearFps != after.videoRearFps) videoFpsOrDefault(after.videoRearFps) else videoFps,
+    videoFrontFps = if (before.videoFrontFps != after.videoFrontFps) videoFpsOrDefault(after.videoFrontFps) else videoFrontFps,
     selfTimer = if (before.selfTimer != after.selfTimer) after.selfTimer else selfTimer,
-    flashMode = if (before.flashMode != after.flashMode) after.flashMode else flashMode
+    flashMode = if (before.flashMode != after.flashMode) after.flashMode else flashMode,
+    videoTorch = if (before.videoTorch != after.videoTorch) after.videoTorch else videoTorch,
+    screenFlash = if (before.screenFlash != after.screenFlash) after.screenFlash else screenFlash
 ).let { if (before.filmSimEnabled != after.filmSimEnabled) it.withFilmOn(after.filmSimEnabled) else it }
 
 internal fun SettingsValues.capturePreferences() = com.rawr.camera.architecture.RestoreCapturePreferences(
@@ -103,9 +106,12 @@ internal fun SettingsValues.capturePreferences() = com.rawr.camera.architecture.
     captureMode = captureModeForId(captureModeId),
     videoResolution = videoResolutionForId(videoResolutionId),
     videoFps = videoFpsOrDefault(videoFps),
+    videoFrontFps = videoFpsOrDefault(videoFrontFps),
     videoLogEnabled = videoLogEnabled,
     videoAspect = videoEncoder.sanitized().aspect,
     photoAspect = com.rawr.camera.model.PhotoAspect.fromId(photoAspectId),
     selfTimer = selfTimer,
-    flashMode = flashMode
+    flashMode = flashMode,
+    videoTorch = videoTorch,
+    screenFlash = screenFlash
 )

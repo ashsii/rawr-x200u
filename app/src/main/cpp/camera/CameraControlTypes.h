@@ -88,6 +88,7 @@ struct CameraControlCapabilities {
     int32_t keptWidth = 0;
     int32_t keptHeight = 0;
     // Active camera profile and the route used by each of its lenses.
+    bool frontFacing = false;
     std::string cameraProfileId;
     std::vector<CameraProfileLens> profileLenses;
 
@@ -109,6 +110,11 @@ struct CameraControlCapabilities {
     int32_t advertisedSensitivityMax = 0;
     int64_t advertisedExposureTimeMaxNs = 0;
     bool extendedExposure = false;
+    [[nodiscard]] int32_t baseSensitivityMax() const {
+        return advertisedSensitivityMax > 0 ? advertisedSensitivityMax : sensitivityMax;
+    }
+    [[nodiscard]] bool hasExtendedIso() const { return sensitivityMax > baseSensitivityMax(); }
+
     int32_t priorityAeTargetFpsMin = 0;
     int32_t priorityAeTargetFpsMax = 0;
     std::vector<std::array<int32_t, 2>> aeTargetFpsRanges;
@@ -121,7 +127,7 @@ struct CameraControlCapabilities {
     bool manualExposureSupported = false;
     bool shutterPrioritySupported = false;
     bool isoPrioritySupported = false;
-    // The HAL's own priority modes (the two above may also be rawr AE's).
+    // Only these modes can use Camera2 priority tags. The two above include app metering.
     bool halShutterPrioritySupported = false;
     bool halIsoPrioritySupported = false;
     // The HAL advertises any AE priority mode. Requests then always write the
@@ -271,9 +277,8 @@ struct CameraControlState {
     int64_t requestedExposureTimeNs = 0;
     int32_t requestedSensitivity = 0;
     int32_t requestedEvSteps = 0;
-    // rawr auto exposure (opt-in): in Auto mode the app solves shutter + ISO
-    // (color/RawrAutoExposure.h) and the repeating request runs AE OFF with
-    // this pair, in the request ISO coordinate.
+    // App-solved pair (Rawr AE or Device AE's shutter-priority fallback).
+    // The repeating request runs AE OFF with this pair in the request ISO coordinate.
     bool rawrAeActive = false;
     int64_t rawrAeExposureTimeNs = 0;
     int32_t rawrAeSensitivity = 0;
@@ -291,6 +296,9 @@ struct CameraControlState {
     // A fixed recording cadence overrides the ordinary Auto exposure floor.
     // Zero restores the still/viewfinder request policy.
     int32_t recordingFps = 0;
+    // Only during a verified X200 Ultra recording attempt, never a session default.
+    int32_t unlistedVideoFps = 0;
+    bool useVideoRecordIntent = false;
 
     std::optional<int64_t> appliedExposureTimeNs;
     std::optional<int32_t> appliedSensitivity;

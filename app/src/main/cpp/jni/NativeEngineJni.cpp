@@ -344,7 +344,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreview
                                                                                                           jobject,
                                                                                                           jlong h,
                                                                                                           jint v) {
-    rawrcam::session::setAntibandingMode(handle(h), static_cast<uint8_t>(std::clamp(v, 0, 3)));
+    rawrcam::session::setAntibandingMode(handle(h), static_cast<uint8_t>(std::clamp(v, 0, 4)));
 }
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setRawrAutoExposure(
     JNIEnv*, jobject, jlong h, jboolean enabled, jint nightLook, jint isoMin, jint isoMax, jlong shutterStartNs,
@@ -446,10 +446,10 @@ Java_com_rawr_camera_integration_NativePreviewEngine_setPersistZslRingEnabled(JN
     rawrcam::session::setPersistZslRingEnabled(handle(h), v == JNI_TRUE);
 }
 extern "C" JNIEXPORT jint JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_prepareExperimentalMultiframe(
-    JNIEnv*, jobject, jlong h, jint maxFrames, jboolean rextureLongFrame, jboolean quadMerge) {
+    JNIEnv*, jobject, jlong h, jint maxFrames, jboolean rextureLongFrame, jboolean quadMerge, jlong litSinceNs) {
     return static_cast<jint>(rawrcam::session::prepareExperimentalMultiframe(
         handle(h), static_cast<uint32_t>(std::clamp(maxFrames, 2, 30)), rextureLongFrame == JNI_TRUE,
-        quadMerge == JNI_TRUE));
+        quadMerge == JNI_TRUE, static_cast<uint64_t>(litSinceNs)));
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_rawr_camera_integration_NativePreviewEngine_setFlashMode(JNIEnv*, jobject, jlong h, jint mode) {
@@ -489,6 +489,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreview
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setFaceDetectionEnabled(
     JNIEnv*, jobject, jlong h, jboolean v) {
     rawrcam::session::setFaceDetectionEnabled(handle(h), v == JNI_TRUE);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setDcg14Enabled(
+    JNIEnv*, jobject, jlong h, jboolean v) {
+    rawrcam::session::setDcg14Enabled(handle(h), v == JNI_TRUE);
 }
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setAutoMinFps(JNIEnv*, jobject,
                                                                                                      jlong h, jint v) {

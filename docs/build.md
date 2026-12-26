@@ -41,16 +41,20 @@ The check verifies non-debuggable packaging, arm64 libraries, alignment, and
 memory-mapped assets, and prints APK/DEX sizes. Preserve release mapping and
 native symbol outputs with your private release records.
 
-A private key cannot update the old debug-signed `com.rawr.camera` installation;
-export needed files and reinstall. Future updates must retain the private key
-and increase `versionCode`. Publishing is manual.
+The ashsii release (`com.ashsii.rawr`) installs alongside stock Rawr
+(`com.rawr.camera`) rather than replacing it. Retain the same signing key
+for updates to this fork. Publishing is manual.
+
+Increment `forkRevision` in [app/build.gradle.kts](../app/build.gradle.kts)
+once for each new fork release. This advances both the fourth component of
+`versionName` (e.g. `0.5.2.1` → `0.5.2.2`) and Android's `versionCode` (30 → 31).
+Keep the revision unchanged when rebuilding the same release.
 
 ## Local tooling
 
-Debug APKs use `debug-<short commit SHA>` as their version name, derived from
+Debug APKs use `<fork version>-debug-<short commit SHA>` as their version name, derived from
 the checked-out Git commit in CI and local builds. Settings > About and native
 photo metadata use the same version. Uncommitted edits do not change this SHA.
-Release versions continue to use `versionName` and `versionCode` in `app/build.gradle.kts`.
 
 Use Gradle directly for APK builds and `adb install -r <apk>` for installation.
 [Offline replay](replay.md) has one launcher: `uv run --no-project tools/replay.py`.
@@ -78,4 +82,4 @@ keytool -genkeypair -keystore /private/path/rawr-debug.jks -alias rawrdebug \
 git-ignored `signing/debug.properties`. The Debug build workflow reads the key from the repository secrets
 `DEBUG_KEYSTORE_BASE64` (the keystore, base64) and `DEBUG_KEYSTORE_PASSWORD` (store and key password, alias
 `rawrdebug`); builds without them (forks' pull requests) use the runner's own key. Only the
-`com.rawr.camera.debug` package and the benchmark build use this key; release signing is above.
+`com.ashsii.rawr.debug` package and the benchmark build use this key; release signing is above.

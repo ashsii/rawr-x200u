@@ -240,6 +240,8 @@ struct LensRoute {
     uint32_t highFpsCropTop = 0;
     uint32_t highFpsCropRight = 0;
     uint32_t highFpsCropBottom = 0;
+    // Set only by vivo_dcg14::applyReadout (VivoDcg14.h), never by a profile: the frames must hold 14-bit codes.
+    bool expects14Bit = false;
     // Lens distortion calibration when the camera reports none (vendor
     // calibration): undistorts photo renders and goes into the DNG as a
     // WarpRectilinear opcode. Defined on its own frame size, scaled to others.

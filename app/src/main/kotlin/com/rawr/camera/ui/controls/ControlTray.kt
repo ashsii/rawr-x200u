@@ -33,6 +33,8 @@ import com.rawr.camera.ui.CaptureDimens
 import com.rawr.camera.ui.CaptureTestTags
 import com.rawr.camera.ui.CaptureText
 import com.rawr.camera.ui.LabelColor
+import com.rawr.camera.ui.LocalScreenFlash
+import com.rawr.camera.ui.screenFlashPanel
 import com.rawr.camera.ui.TileColor
 
 internal val CameraRowHeight = 40.dp
@@ -272,7 +274,7 @@ internal fun ControlTray(
 
     val accent = CaptureColors.Accent
     EvenTray(
-        modifier.then(if (overlay) Modifier else Modifier.background(Color.Black))
+        modifier.then(if (overlay) Modifier else Modifier.screenFlashPanel(LocalScreenFlash.current).background(Color.Black))
             .onGloballyPositioned { drag.trayTopInRoot = it.positionInRoot().y }
             .drawBehind { drawInsertionLine(drag, accent) },
         drag

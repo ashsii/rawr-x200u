@@ -54,6 +54,7 @@ class CameraControlSurface final {
     void setAutoMinFps(int fps);
     void setAePriorityDisabled(bool disabled);
     void setFaceDetectionEnabled(bool enabled);
+    void setDcg14Enabled(bool enabled);
     void setVideoMode(bool video, int fps);
     bool setRecordingFps(int fps);
     void setShutterAngleDegrees(double degrees);

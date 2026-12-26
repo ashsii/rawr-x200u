@@ -434,9 +434,11 @@ private fun QuickExposurePage(
     SegmentedRow(
         "anti_flicker", "Anti-flicker", AntiFlicker.entries.map { it.label }, quick.antiFlicker.ordinal, !quick.locked
     ) { onQuickEvent(CaptureQuickEvent.SetAntiFlicker(AntiFlicker.entries[it])) }
-    // Photo: the flash for stills (auto and on fire it for one fresh frame, torch keeps the LED lit so merge keeps
-    // working). Video: the torch. A lens without a flash ignores both.
-    if (state.captureMode == CaptureMode.Video) {
+    if (state.frontFacing) {
+        SegmentedRow(
+            "screen_flash", "Screen flash", listOf("Off", "On"), if (state.screenFlashEnabled) 1 else 0, true
+        ) { dispatch(SetScreenFlash(it == 1)) }
+    } else if (state.captureMode == CaptureMode.Video) {
         SegmentedRow(
             "torch", "Torch", listOf("Off", "On"), if (state.videoTorch) 1 else 0, true
         ) { dispatch(SetVideoTorch(it == 1)) }

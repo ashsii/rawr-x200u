@@ -8,12 +8,12 @@ internal object NativeExposurePresentation {
         current: CaptureUiState,
         snapshot: NativeCameraUiSnapshot,
         projection: NativeExposureProjection,
-        videoFpsChanged: Boolean
+        contextChanged: Boolean
     ): CaptureUiState {
         // Applied/telemetry readouts stay in shutter speeds (1/N) in every
         // mode, including Video: the monitor mirrors the actual exposure.
         // The shutter control resolves through the candidate labels, so
-        // it shows degrees in Video (see CompactExposureButton).
+        // it shows degrees in Video (see ParamExposureButton).
         // Long exposure pending: the viewfinder runs 1/5 s at raised ISO;
         // show what the capture will use instead.
         val deferred = snapshot.deferredCaptureExposureNs > 0L
@@ -63,12 +63,13 @@ internal object NativeExposurePresentation {
         // necessarily one or more frames behind a just-selected held value, so
         // feeding that stale Camera2 request back into Compose makes the rail
         // visibly jump/revert and can make priority control appear nonfunctional.
-        // Keep held request selections stable while gestures await the
-        // backend. Applied readouts remain CaptureResult truth above.
+        // Optimistic selections only belong to the current grid. On a lens, mode or FPS
+        // change use the new grid's initial IDs, derived from the restored native requests.
         val requestedShutterId =
-            if (current.exposureControl.mode == ExposureMode.ShutterPriority ||
-                (current.exposureControl.mode == ExposureMode.Manual && snapshot.semanticExposureMode in 1..2) ||
-                videoFpsChanged) {
+            if (contextChanged) {
+                projection.capabilities.shutter.initialCandidateId
+            } else if (current.exposureControl.mode == ExposureMode.ShutterPriority ||
+                (current.exposureControl.mode == ExposureMode.Manual && snapshot.semanticExposureMode in 1..2)) {
                 current.exposureControl.requestedShutterId
             } else if (snapshot.requestedShutterAngleDegrees != null && snapshot.semanticExposureMode in 1..2) {
                 projection.shutterAnglesDeg.entries.firstOrNull { it.value == snapshot.requestedShutterAngleDegrees }?.key
@@ -78,16 +79,16 @@ internal object NativeExposurePresentation {
                     ?: current.exposureControl.requestedShutterId
             }
         val requestedIsoId =
-            if (current.exposureControl.mode == ExposureMode.IsoPriority) {
+            if (contextChanged) {
+                projection.capabilities.iso.initialCandidateId
+            } else if (current.exposureControl.mode == ExposureMode.IsoPriority) {
                 current.exposureControl.requestedIsoId
             } else {
                 projection.isoValues.minByOrNull { (_, v) -> kotlin.math.abs(v - snapshot.requestedSensitivity) }?.key
                     ?: current.exposureControl.requestedIsoId
             }
         val requestedEvId =
-            projection.evSteps.entries
-                .firstOrNull { it.value == snapshot.requestedEvSteps }
-                ?.key
+            projection.evSteps.entries.minByOrNull { kotlin.math.abs(it.value - snapshot.requestedEvSteps) }?.key
                 ?: current.exposureControl.requestedEvId
         val longExposure = LongExposureUiState(
             deferredNs = snapshot.deferredCaptureExposureNs,

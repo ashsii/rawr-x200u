@@ -1,5 +1,8 @@
 package com.rawr.camera.settings.model
 
+/** The display is an independent light source, never a Camera2 flash mode. */
+data class ScreenFlashSettings(val photo: Boolean = false, val video: Boolean = false)
+
 /**
  * Flash for stills. The ordinal is what the camera runs (0 off, 1 auto, 2 on, 3 torch). Torch keeps the LED lit,
  * so every frame is lit alike and merge keeps working; auto and on fire the strobe, and with multiframe the camera

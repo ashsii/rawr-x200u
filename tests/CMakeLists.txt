@@ -85,6 +85,8 @@ rawr_test(ae_post_gain_curve_test
   "${RAWR_ROOT}/tests/native/ae_post_gain_curve_test.cpp")
 rawr_test(auto_key_exposure_test
   "${RAWR_ROOT}/tests/native/auto_key_exposure_test.cpp")
+rawr_test(flicker_detector_test
+  "${RAWR_ROOT}/tests/native/flicker_detector_test.cpp")
 rawr_test(rawr_auto_exposure_test
   "${RAWR_ROOT}/tests/native/rawr_auto_exposure_test.cpp")
 rawr_test(camera_focus_controls_test
@@ -132,6 +134,13 @@ rawr_test(camera_key_result_test
   "${RAWR_ROOT}/tests/native/camera_key_result_test.cpp")
 rawr_test(camera_start_ladder_test
   "${RAWR_ROOT}/tests/native/camera_start_ladder_test.cpp")
+rawr_test(vivo_dcg14_test
+  "${RAWR_ROOT}/tests/native/vivo_dcg14_test.cpp"
+  "${APP}/camera/CameraRouting.cpp"
+  "${APP}/camera/CameraProfileJson.cpp"
+  "${APP}/color/DcpProfile.cpp"
+  "${APP}/color/ColorMath.cpp"
+  "${APP}/geometry/LensDistortion.cpp")
 rawr_test(burst_noise_fit_test
   "${RAWR_ROOT}/tests/native/burst_noise_fit_test.cpp"
   "${RAWR_ROOT}/native/multiframe/pipeline/src/BurstNoiseEstimate.cpp")
@@ -296,6 +305,8 @@ rawr_test(crop_window_fractions_test
   "${RAWR_ROOT}/tests/native/crop_window_fractions_test.cpp")
 rawr_test(video_crop_mirror_test
   "${RAWR_ROOT}/tests/native/video_crop_mirror_test.cpp")
+rawr_test(video_cadence_test
+  "${RAWR_ROOT}/tests/native/video_cadence_test.cpp")
 rawr_test(aspect_crop_test
   "${RAWR_ROOT}/tests/native/aspect_crop_test.cpp")
 rawr_test(camera_workarounds_test

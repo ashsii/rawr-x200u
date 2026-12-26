@@ -46,7 +46,7 @@ void setPipelineDiagnostic(EngineHandle handle, uint32_t mode) noexcept;
 void setPersistentDiagnosticsEnabled(EngineHandle handle, bool enabled) noexcept;
 void setPersistZslRingEnabled(EngineHandle handle, bool enabled) noexcept;
 uint32_t prepareExperimentalMultiframe(EngineHandle handle, uint32_t maxFrames, bool rextureLongFrame,
-                                       bool quadMerge = false) noexcept;
+                                       bool quadMerge = false, uint64_t litSinceNs = 0) noexcept;
 void setFlashMode(EngineHandle handle, int mode) noexcept;
 uint64_t startPreparedMultiframeCapture(EngineHandle handle, rawrcam::encoding::dng::DngCaptureContext baseDng,
                                         rawrcam::encoding::dng::DngCaptureContext mergedDng,
@@ -70,6 +70,7 @@ void setExpectedMergeFrames(EngineHandle handle, uint32_t frames) noexcept;
 void setAutoMinFps(EngineHandle handle, int fps) noexcept;
 void setAePriorityDisabled(EngineHandle handle, bool disabled) noexcept;
 void setFaceDetectionEnabled(EngineHandle handle, bool enabled) noexcept;
+void setDcg14Enabled(EngineHandle handle, bool enabled) noexcept;
 bool setRecordingFps(EngineHandle handle, int fps) noexcept;
 void setPreviewForeground(EngineHandle handle, bool foreground) noexcept;
 void setUiPresentationActive(EngineHandle handle, bool active) noexcept;

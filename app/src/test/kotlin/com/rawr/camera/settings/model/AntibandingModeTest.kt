@@ -17,7 +17,9 @@ class AntibandingModeTest {
 
     @Test
     fun autoWithRawrAeUsesTheRegionsMains() {
-        assertEquals(1, antibandingModeFor(AntiFlicker.Auto, rawrAeOn = true, region = "ID"))
+        // 50 Hz flicker is looked for; whole 60 Hz periods cost nothing, so they are always kept.
+        assertEquals(ANTIBANDING_DETECT_50_HZ, antibandingModeFor(AntiFlicker.Auto, rawrAeOn = true, region = "ID"))
+        assertEquals(4, ANTIBANDING_DETECT_50_HZ)
         assertEquals(2, antibandingModeFor(AntiFlicker.Auto, rawrAeOn = true, region = "US"))
         // Both frequencies in use, or unknown: the camera's own detection stays in charge.
         assertEquals(3, antibandingModeFor(AntiFlicker.Auto, rawrAeOn = true, region = "JP"))
@@ -26,6 +28,7 @@ class AntibandingModeTest {
     @Test
     fun chosenModesAndTheCamerasAeAreNeverOverridden() {
         assertEquals(3, antibandingModeFor(AntiFlicker.Auto, rawrAeOn = false, region = "ID"))
+        assertEquals(1, antibandingModeFor(AntiFlicker.Hz50, rawrAeOn = true, region = "ID"))
         assertEquals(2, antibandingModeFor(AntiFlicker.Hz60, rawrAeOn = true, region = "ID"))
         assertEquals(0, antibandingModeFor(AntiFlicker.Off, rawrAeOn = true, region = "ID"))
     }

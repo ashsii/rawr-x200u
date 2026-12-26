@@ -50,6 +50,7 @@ std::string serializeCameraControlState(const CameraControlState& st) {
     s << '{' << "\"generation\":" << c.generation << ",\"cameraId\":" << quoted(c.cameraId)
       << ",\"lensId\":" << quoted(c.lensId) << ",\"rawWidth\":" << c.rawWidth << ",\"rawHeight\":" << c.rawHeight
       << ",\"keptWidth\":" << c.keptWidth << ",\"keptHeight\":" << c.keptHeight
+      << ",\"frontFacing\":" << (c.frontFacing ? "true" : "false")
       << ",\"cameraProfile\":" << quoted(c.cameraProfileId)
       << ",\"profileLenses\":[";
     for (size_t i = 0; i < c.profileLenses.size(); ++i) {
@@ -124,7 +125,7 @@ std::string serializeCameraControlState(const CameraControlState& st) {
     }
     s << ']' << ",\"recordingFps\":" << st.recordingFps
       << ",\"recordingExposureLimitNs\":"
-      << (st.recordingFps > 0 ? 1'000'000'000LL / st.recordingFps : 0)
+      << (st.recordingFps > 0 ? longestVideoExposureNs(1'000'000'000LL / st.recordingFps) : 0)
       << ",\"requestedExposureTimeNs\":" << st.requestedExposureTimeNs
       << ",\"requestedSensitivity\":" << st.requestedSensitivity << ",\"requestedEvSteps\":" << st.requestedEvSteps
       << ",\"requestedManualFocusNormalized\":" << st.requestedManualFocusNormalized

@@ -39,6 +39,7 @@ class VideoEncoderConfigTest {
     @Test fun keyframeIntervalScalesWithFrameRate() {
         assertEquals(listOf(1, 12, 24, 48), KeyframeInterval.entries.map { it.frames(24) })
         assertEquals(listOf(1, 15, 30, 60), KeyframeInterval.entries.map { it.frames(30) })
+        assertEquals(listOf(1, 30, 60, 120), KeyframeInterval.entries.map { it.frames(60) })
     }
 
     @Test fun keyframeWireValuesMapToNearestChoice() {

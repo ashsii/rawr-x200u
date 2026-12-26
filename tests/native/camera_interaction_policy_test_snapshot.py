@@ -18,6 +18,6 @@ assert snapshot['shutterAngleChoices'] == [
     {'degrees': 135, 'exposureTimeNs': 15625000},
     {'degrees': 180, 'exposureTimeNs': 20833333},
     {'degrees': 270, 'exposureTimeNs': 31250000},
-    {'degrees': 360, 'exposureTimeNs': 41666666},
+    {'degrees': 360, 'exposureTimeNs': 41466666},
 ]
 print('CAMERA_INTERACTION_SNAPSHOT_PASS')

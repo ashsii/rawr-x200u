@@ -1,5 +1,6 @@
 #include "camera/CameraControlCapabilities.h"
 
+#include <camera/NdkCameraMetadata.h>
 #include <camera/NdkCameraMetadataTags.h>
 #include <sys/system_properties.h>
 
@@ -70,17 +71,7 @@ CameraControlState readInitialCameraControlState(const ACameraMetadata* characte
         e && e->data.i64 && e->count >= 1) {
         state.capabilities.maxFrameDurationNs = e->data.i64[0];
     }
-    auto& caps = state.capabilities;
-    caps.advertisedSensitivityMax = caps.sensitivityMax;
-    caps.advertisedExposureTimeMaxNs = caps.exposureTimeMaxNs;
-    // Lens profile opt-in: request past the advertised bounds.
-    if (route.exposure.extended && caps.sensitivityMax > 0 && caps.exposureTimeMaxNs > 0) {
-        caps.extendedExposure = true;
-        caps.sensitivityMax = std::max(caps.sensitivityMax, std::min(route.exposure.isoMax, kExtendedIsoMax));
-        caps.exposureTimeMaxNs =
-            std::max(caps.exposureTimeMaxNs, std::min(route.exposure.shutterMaxNs, kExtendedShutterMaxNs));
-        caps.maxFrameDurationNs = std::max(caps.maxFrameDurationNs, caps.exposureTimeMaxNs);
-    }
+    applyLensExposureRange(state.capabilities, route.exposure);
 
     // Pick the broadest advertised normal-AE FPS range for Camera2 priority
     // modes. TEMPLATE_PREVIEW commonly defaults to 30/30; that silently caps
@@ -238,7 +229,8 @@ std::string describeCameraControlCapabilities(const CameraControlState& state) {
     const auto& c = state.capabilities;
     std::ostringstream out;
     out << "CAMERA_CONTROL_CAPS cameraId=" << c.cameraId << " generation=" << c.generation
-        << " isoRange=" << c.sensitivityMin << ".." << c.sensitivityMax << " exposureNsRange=" << c.exposureTimeMinNs
+        << " isoRange=" << c.sensitivityMin << ".." << c.sensitivityMax
+        << " advertisedIsoMax=" << c.advertisedSensitivityMax << " exposureNsRange=" << c.exposureTimeMinNs
         << ".." << c.exposureTimeMaxNs << " priorityAeFps=" << c.priorityAeTargetFpsMin << ".."
         << c.priorityAeTargetFpsMax << " evSteps=" << c.evMinSteps << ".." << c.evMaxSteps
         << " evStep=" << c.evStepNumerator << '/' << c.evStepDenominator
@@ -251,7 +243,8 @@ std::string describeCameraControlCapabilities(const CameraControlState& state) {
         if (i) out << ',';
         out << static_cast<int>(c.supportedAwbModes[i]);
     }
-    out << "] manualGains=" << c.manualGainsSupported;
+    out << "] manualGains=" << c.manualGainsSupported << " aeFpsRanges=";
+    for (const auto& range : c.aeTargetFpsRanges) out << '[' << range[0] << ',' << range[1] << ']';
     return out.str();
 }
 

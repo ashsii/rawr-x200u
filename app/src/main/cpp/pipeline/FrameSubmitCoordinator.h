@@ -116,6 +116,8 @@ class FrameSubmitCoordinator final {
         videoSubmitted_ = 0;
         videoDrops_ = 0;
         previewSkippedDuringVideo_ = 0;
+        lastVideoMonitorNs_ = 0;
+        lastVideoMeterNs_ = 0;
         videoDropReasons_ = {};
         lastVideoSubmitFailure_.clear();
     }
@@ -132,7 +134,7 @@ class FrameSubmitCoordinator final {
     // Idle video-mode preview crop: recording output size (0 = full frame).
     // Written on the camera worker, read on the submit thread.
     // Video mode above 30 fps: frame inside the high-fps sensor mode's image area.
-    void setVideoHighFps(bool value) noexcept { videoHighFps_.store(value, std::memory_order_relaxed); }
+    void setVideoModeFps(int fps) noexcept { videoModeFps_.store(fps, std::memory_order_relaxed); }
     void setVideoPreviewCropOut(uint32_t width, uint32_t height) noexcept {
         videoCropOutWidth_.store(width, std::memory_order_relaxed);
         videoCropOutHeight_.store(height, std::memory_order_relaxed);
@@ -215,7 +217,7 @@ class FrameSubmitCoordinator final {
     // Three GPU slots + one ingress image + one unmatched image leave one
     // AImageReader lease free (maxImages=6) during ordinary preview operation.
     static constexpr size_t kMaxPairerImages = imaging::kMaxPairerImages;
-    static constexpr size_t kMaxPairerImagesFullSize = 3;  // of the viewfinder reader's 6
+    static constexpr size_t kMaxPairerImagesLateResult = 3;  // of the viewfinder reader's 6
     static constexpr size_t kMaxPairerMetadata = imaging::kMaxPairerMetadata;
     void trimPairer();
 
@@ -285,6 +287,7 @@ class FrameSubmitCoordinator final {
     std::unique_ptr<rawrcam::imaging::FramePairer> framePairer_;
     // Generation of the latest accepted image+metadata pair; read once by takePairedGeneration().
     std::atomic<uint64_t> pairedGeneration_{0};
+    bool awaitingFirstPair_ = true;
     std::atomic<bool> bridgeRequested_{false};
     FrameSubmitConfiguration config_{};
     bool configured_ = false;
@@ -295,6 +298,7 @@ class FrameSubmitCoordinator final {
     uint64_t videoDrops_ = 0;
     // Live RAW content sampling (logcat, at most once per second of sensor time).
     uint64_t lastRawContentStatsNs_ = 0;
+    uint64_t rawDepthConfirmedGeneration_ = 0;  // the forced 14-bit session a frame has already proven
     double lastRepeatingExposure_ = 0.0;  // exposure time x sensitivity of the last untagged frame
     float lastRepeatingGain_ = 1.0f;      // its preview post-gain
     std::string lastSubmitFailure_;
@@ -320,14 +324,17 @@ class FrameSubmitCoordinator final {
     VideoDropReasons videoDropReasons_{};
     std::string lastVideoSubmitFailure_;
     [[nodiscard]] bool videoActive() const noexcept;
+    void videoFrameSubmitted() noexcept { ++videoSubmitted_; }
     uint64_t previewSkippedDuringVideo_ = 0;
+    uint64_t lastVideoMonitorNs_ = 0;
+    uint64_t lastVideoMeterNs_ = 0;
     int displayRotationDegrees_ = 0;
     int scopeDeviceRotationDegrees_ = 0;
     tonemap::TonemapParams tonemapParams_{};
     // Written on the camera worker, read on the submit thread.
     std::atomic<bool> filmSimEnabled_ = false;
     std::atomic<uint32_t> videoCropOutWidth_{0};
-    std::atomic<bool> videoHighFps_{false};
+    std::atomic<int> videoModeFps_{0};
     std::atomic<uint32_t> videoCropOutHeight_{0};
     spektrafilm_native::FilmLook filmLook_{};
     uint32_t viewfinderDivisor_ = 2;

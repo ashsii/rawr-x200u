@@ -16,6 +16,9 @@
 // rectangle (packed like the spot, nonzero) also fill focus luma bins.
 // WB sampler: unclipped samples inside the sample rectangle
 // add their RGB (x SAMPLE_SCALE) to three sums and a count.
+// Each partition also keeps the log sums of its ROW_GROUPS groups of rows, no
+// sample lower than ROW_FLOOR_EV under the clip (lamp flicker detection).
+// What every sample adds to is summed per invocation and added once at the end.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0, rgba16f) uniform readonly image2D src;
 layout(std430, binding = 1) buffer Partial { uint data[]; }
@@ -29,7 +32,9 @@ const uint COUNTERS = 12u;
 const float SAMPLE_SCALE = 1024.0;
 const uint CHANNEL = BIN_COUNT;
 const uint FOCUS = 2u * BIN_COUNT;
-const uint STRIDE = 3u * BIN_COUNT + COUNTERS;
+const uint ROW_GROUPS = 4u;  // 64 over the frame
+const uint STRIDE = 3u * BIN_COUNT + COUNTERS + 2u * ROW_GROUPS;
+const float ROW_FLOOR_EV = 9.0;
 const float CHANNEL_CLIP = 0.95;
 const float FRAME_LOG_MIN = -24.0;
 const float FRAME_LOG_SCALE = 16.0;
@@ -38,6 +43,7 @@ const float MIN_EV = -20.0;
 const float BINS_PER_EV = 256.0 / 24.0;
 shared uint bins[3u * BIN_COUNT];
 shared uint counters[COUNTERS];
+shared uint groups[2u * ROW_GROUPS];  // log sums, then sample counts
 layout(push_constant) uniform PC {
     uint width;
     uint height;
@@ -73,6 +79,7 @@ void main() {
     bins[CHANNEL + li] = 0u;
     bins[FOCUS + li] = 0u;
     if (li < COUNTERS) counters[li] = 0u;
+    if (li < 2u * ROW_GROUPS) groups[li] = 0u;
     barrier();
 
     uint block = pc.sampleBlockSize & 255u;
@@ -81,72 +88,92 @@ void main() {
     uint blocksX = (pc.width + block - 1u) / block;
     uint blocksY = (pc.height + block - 1u) / block;
     uint part = gl_WorkGroupID.x;
-    uint by0 = (part * blocksY) / PARTITIONS;
-    uint by1 = ((part + 1u) * blocksY) / PARTITIONS;
     vec3 lumaRow = vec3(pc.lumaR, pc.lumaG, pc.lumaB);
     vec3 invCeil = vec3(pc.invCeilR, pc.invCeilG, pc.invCeilB);
     bool channelOn = invCeil.r > 0.0 || invCeil.g > 0.0 || invCeil.b > 0.0;
 
-    for (uint by = by0; by < by1; ++by) {
-        uint y0 = by * block;
-        uint validH = min(block, pc.height - y0);
-        for (uint bx = li; bx < blocksX; bx += 256u) {
-            uint x0 = bx * block;
-            uint validW = min(block, pc.width - x0);
-            uint validCount = validW * validH;
-            uint lane = hash2(uvec2(bx, by)) % validCount;
-            uint x = x0 + (lane % validW);
-            uint y = y0 + (lane / validW);
+    uint rowFloor = pc.clipLuma > 0.0
+        ? uint(clamp((log2(pc.clipLuma) - ROW_FLOOR_EV - FRAME_LOG_MIN) * FRAME_LOG_SCALE + 0.5, 0.0, FRAME_LOG_MAX))
+        : 0u;
+    uint weightSum = 0u, sampleSum = 0u, clippedSum = 0u, logSum = 0u, frameSum = 0u;
 
-            vec3 c = max(imageLoad(src, ivec2(x, y)).rgb, vec3(0.0));
-            float luma = dot(lumaRow, c);
-            if (isnan(luma)) luma = 0.0;
-            bool clipped = pc.clipLuma > 0.0 && luma >= pc.clipLuma;
-            float frameLuma = clipped ? pc.clipLuma : luma;
-            float frameLog = frameLuma > 0.0 ? (log2(frameLuma) - FRAME_LOG_MIN) * FRAME_LOG_SCALE : 0.0;
-            atomicAdd(counters[4], uint(clamp(frameLog + 0.5, 0.0, FRAME_LOG_MAX)));
-            atomicAdd(counters[5], 1u);
-            if (pc.wbSample != 0u && !clipped && insideRect(pc.wbSample, x, y)) {
-                vec3 s = clamp(c, vec3(0.0), vec3(16.0)) * SAMPLE_SCALE;
-                atomicAdd(counters[8], uint(s.r + 0.5));
-                atomicAdd(counters[9], uint(s.g + 0.5));
-                atomicAdd(counters[10], uint(s.b + 0.5));
-                atomicAdd(counters[11], 1u);
+    for (uint g = 0u; g < ROW_GROUPS; ++g) {
+        uint group = part * ROW_GROUPS + g;
+        uint by0 = (group * blocksY) / (PARTITIONS * ROW_GROUPS);
+        uint by1 = ((group + 1u) * blocksY) / (PARTITIONS * ROW_GROUPS);
+        uint groupLog = 0u, groupCount = 0u;
+        for (uint by = by0; by < by1; ++by) {
+            uint y0 = by * block;
+            uint validH = min(block, pc.height - y0);
+            for (uint bx = li; bx < blocksX; bx += 256u) {
+                uint x0 = bx * block;
+                uint validW = min(block, pc.width - x0);
+                uint validCount = validW * validH;
+                uint lane = hash2(uvec2(bx, by)) % validCount;
+                uint x = x0 + (lane % validW);
+                uint y = y0 + (lane / validW);
+
+                vec3 c = max(imageLoad(src, ivec2(x, y)).rgb, vec3(0.0));
+                float luma = dot(lumaRow, c);
+                if (isnan(luma)) luma = 0.0;
+                bool clipped = pc.clipLuma > 0.0 && luma >= pc.clipLuma;
+                float frameLuma = clipped ? pc.clipLuma : luma;
+                float frameLog = frameLuma > 0.0 ? (log2(frameLuma) - FRAME_LOG_MIN) * FRAME_LOG_SCALE : 0.0;
+                uint logStep = uint(clamp(frameLog + 0.5, 0.0, FRAME_LOG_MAX));
+                logSum += logStep;
+                groupLog += max(logStep, rowFloor);
+                ++groupCount;
+                if (pc.wbSample != 0u && !clipped && insideRect(pc.wbSample, x, y)) {
+                    vec3 s = clamp(c, vec3(0.0), vec3(16.0)) * SAMPLE_SCALE;
+                    atomicAdd(counters[8], uint(s.r + 0.5));
+                    atomicAdd(counters[9], uint(s.g + 0.5));
+                    atomicAdd(counters[10], uint(s.b + 0.5));
+                    atomicAdd(counters[11], 1u);
+                }
+                if (pc.focus != 0u && insideRect(pc.focus, x, y)) {
+                    atomicAdd(bins[FOCUS + (clipped ? BIN_COUNT - 1u : sceneBin(luma))], 1u);
+                    atomicAdd(counters[6], 1u);
+                }
+                uint w;
+                if (pc.spot != 0u) {
+                    if (!insideRect(pc.spot, x, y)) continue;
+                    w = 1u;
+                } else if (weighting == 1u) {
+                    vec2 d = (vec2(x, y) - 0.5 * vec2(pc.width, pc.height)) / (0.5 * shortSide);
+                    w = 1u + uint(31.0 * exp(-4.5 * dot(d, d)));
+                } else if (weighting == 2u) {
+                    w = 1u;
+                } else {
+                    bool centre = 4u * x >= pc.width && 4u * x < 3u * pc.width && 4u * y >= pc.height &&
+                                  4u * y < 3u * pc.height;
+                    w = centre ? 3u : 1u;
+                }
+                atomicAdd(bins[clipped ? BIN_COUNT - 1u : sceneBin(luma)], w);
+                if (channelOn) {
+                    vec3 rel = c * invCeil;
+                    float peak = max(rel.r, max(rel.g, rel.b));
+                    if (isnan(peak)) peak = 0.0;
+                    atomicAdd(bins[CHANNEL + (peak >= CHANNEL_CLIP ? BIN_COUNT - 1u : sceneBin(peak))], w);
+                }
+                weightSum += w;
+                ++sampleSum;
+                if (clipped) clippedSum += w;
             }
-            if (pc.focus != 0u && insideRect(pc.focus, x, y)) {
-                atomicAdd(bins[FOCUS + (clipped ? BIN_COUNT - 1u : sceneBin(luma))], 1u);
-                atomicAdd(counters[6], 1u);
-            }
-            uint w;
-            if (pc.spot != 0u) {
-                if (!insideRect(pc.spot, x, y)) continue;
-                w = 1u;
-            } else if (weighting == 1u) {
-                vec2 d = (vec2(x, y) - 0.5 * vec2(pc.width, pc.height)) / (0.5 * shortSide);
-                w = 1u + uint(31.0 * exp(-4.5 * dot(d, d)));
-            } else if (weighting == 2u) {
-                w = 1u;
-            } else {
-                bool centre = 4u * x >= pc.width && 4u * x < 3u * pc.width && 4u * y >= pc.height &&
-                              4u * y < 3u * pc.height;
-                w = centre ? 3u : 1u;
-            }
-            atomicAdd(bins[clipped ? BIN_COUNT - 1u : sceneBin(luma)], w);
-            if (channelOn) {
-                vec3 rel = c * invCeil;
-                float peak = max(rel.r, max(rel.g, rel.b));
-                if (isnan(peak)) peak = 0.0;
-                atomicAdd(bins[CHANNEL + (peak >= CHANNEL_CLIP ? BIN_COUNT - 1u : sceneBin(peak))], w);
-            }
-            atomicAdd(counters[0], w);
-            atomicAdd(counters[1], 1u);
-            if (clipped) atomicAdd(counters[2], w);
         }
+        frameSum += groupCount;
+        atomicAdd(groups[g], groupLog);
+        atomicAdd(groups[ROW_GROUPS + g], groupCount);
     }
+    atomicAdd(counters[0], weightSum);
+    atomicAdd(counters[1], sampleSum);
+    atomicAdd(counters[2], clippedSum);
+    atomicAdd(counters[4], logSum);
+    atomicAdd(counters[5], frameSum);
     barrier();
     uint base = part * STRIDE;
     partial.data[base + li] = bins[li];
     partial.data[base + CHANNEL + li] = bins[CHANNEL + li];
     partial.data[base + FOCUS + li] = bins[FOCUS + li];
     if (li < COUNTERS) partial.data[base + 3u * BIN_COUNT + li] = counters[li];
+    if (li < 2u * ROW_GROUPS) partial.data[base + 3u * BIN_COUNT + COUNTERS + li] = groups[li];
 }

@@ -140,8 +140,8 @@ data class CaptureUiState(
     val captureMode: CaptureMode = CaptureMode.Photo,
     val videoResolution: com.rawr.camera.video.VideoResolutionMode =
         com.rawr.camera.video.VideoResolutionMode.HD1080,
-    /** Recording frame rate; only 24 and 30 are supported by the native recorder. */
-    val videoFps: Int = 30,
+    val videoRearFps: Int = 30,
+    val videoFrontFps: Int = 30,
     val videoLogEnabled: Boolean = false,
     /** Cinema/panoramic crop of the recording, kept horizontal in the world. */
     val videoAspect: com.rawr.camera.video.VideoAspect = com.rawr.camera.video.VideoAspect.Native,
@@ -207,8 +207,10 @@ data class CaptureUiState(
         com.rawr.camera.settings.model.SelfTimer.Off,
     /** Flash for stills; persisted via settings. */
     val flashMode: com.rawr.camera.settings.model.FlashMode = com.rawr.camera.settings.model.FlashMode.Off,
-    /** Torch while in video mode; off at each launch. */
+    /** Rear video torch and front display light are separate from the rear photo flash. */
     val videoTorch: Boolean = false,
+    val frontFacing: Boolean = false,
+    val screenFlash: com.rawr.camera.settings.model.ScreenFlashSettings = com.rawr.camera.settings.model.ScreenFlashSettings(),
     /** Remaining countdown in ms while a self-timer run is active; null when idle. */
     val selfTimerRemainingMs: Long? = null,
     /** Monotonic run id; ticks from a stale run are ignored. */
@@ -233,6 +235,19 @@ data class CaptureUiState(
     /** Post-shutter capture presses native has not armed yet (hold starts at the press). */
     val bracketHoldPresses: Int = 0
 ) {
+    /** A lens change selects a group without overwriting either saved rate. */
+    val videoFps: Int get() = if (frontFacing) videoFrontFps else videoRearFps
+
+    val screenFlashEnabled: Boolean
+        get() = frontFacing && (if (captureMode == CaptureMode.Video) screenFlash.video else screenFlash.photo)
+
+    val hardwareFlashMode: Int
+        get() = when {
+            frontFacing -> 0
+            captureMode == CaptureMode.Video -> if (videoTorch) 3 else 0
+            else -> flashMode.ordinal
+        }
+
     /** From the shutter press until the post-shutter frames are in: the user should hold still. */
     val bracketHoldActive: Boolean
         get() = (bracketHoldPresses > 0 && (!fullSizeCapture || fullSizeCaptureSerial == fullSizePressSerial)) ||

@@ -144,6 +144,24 @@ void testBlockUniformity() {
     assert(std::string(rawBlockUniformity(source, input).verdict) == "flat");
 }
 
+void testSampledMaximumTellsTenBitFromFourteen() {
+    // The size of a binned viewfinder frame, with padded rows: padding never counts.
+    constexpr uint32_t width = 4080, height = 3072, stride = width + 16;
+    std::vector<uint16_t> pixels(size_t(stride) * height, 0xffff);
+    const auto fill = [&](uint16_t value) {
+        for (uint32_t y = 0; y < height; ++y) std::fill_n(pixels.begin() + size_t(y) * stride, width, value);
+    };
+    const RawPixelSource source{reinterpret_cast<const uint8_t*>(pixels.data()), RawPixelFormat::Raw16, width, height,
+                                size_t(stride) * sizeof(uint16_t)};
+    fill(1023);  // a blown 10-bit frame
+    assert(rawSampledMaximum(source) == 1023);
+    fill(1030);  // a 14-bit frame in the dark
+    assert(rawSampledMaximum(source) == 1030);
+    RawPixelSource broken = source;
+    broken.rowStrideBytes = width;
+    assert(!rawSampledMaximum(broken));
+}
+
 }  // namespace
 
 int main() {
@@ -187,6 +205,7 @@ int main() {
     assert(iso && iso->exposureTimeNs == 5000000 && iso->sensitivity == 400);
     assert(!StillExposureGuard::requestExposure(sample, 0));
     testRaw10Unpack();
+    testSampledMaximumTellsTenBitFromFourteen();
     testPackedCopyHonoursStride();
     testStatsSeparateChannels();
     std::cout << "raw_pixel_source_test passed\n";

@@ -72,10 +72,10 @@ VideoSession::ProcessingKey VideoSession::predictedKey(uint32_t width, uint32_t 
                          height,
                          rawWidth,
                          rawHeight,
-                         output_.preferredFormat(bitDepth),
+                         output_.preferredFormat(bitDepth, highFps_),
                          desiredConfig_.fccSteps,
                          desiredConfig_.defringeStrength,
-                         kept_};
+                         kept_, highFps_};
 }
 void VideoSession::setProcessingConfig(const VideoProcessingConfig& config) noexcept {
     desiredConfig_ = config;
@@ -103,7 +103,7 @@ bool VideoSession::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint3
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startedAt).count();
     };
     try {
-        if (!output_.start(env, javaSurface, width, height, bitDepth)) return false;
+        if (!output_.start(env, javaSurface, width, height, bitDepth, highFps_)) return false;
         const double swapchainMs = sinceStartMs();
         activeConfig_ = desiredConfig_;
         ProcessingKey key{width,
@@ -113,7 +113,7 @@ bool VideoSession::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint3
                           output_.format(),
                           activeConfig_.fccSteps,
                           activeConfig_.defringeStrength,
-                          kept_};
+                          kept_, highFps_};
         const bool reused = hasProcessing(key);
         if (!reused) {
             resources_.release();

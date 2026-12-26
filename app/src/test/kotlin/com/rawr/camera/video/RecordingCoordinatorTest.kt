@@ -53,6 +53,21 @@ class RecordingCoordinatorTest {
     )
     private fun RecordingCoordinator.release() { closeWhenIdle {} }
 
+    @Test fun stoppingWhileScreenLightWarmsUpDoesNotStartRecording() = runTest {
+        val light = CompletableDeferred<Unit>()
+        val owner = RecordingCoordinator(Controller(mode = CaptureMode.Video), { error("Stopped before exposure") },
+            { 0L }, { Unit }, { true }, { null }, dispatcher = StandardTestDispatcher(testScheduler),
+            prepareScreenFlash = { light.await() })
+        owner.start()
+        runCurrent()
+        assertEquals(RecordingPhase.Starting, owner.state.value.phase)
+        owner.stop().join()
+        light.complete(Unit)
+        runCurrent()
+        assertEquals(RecordingPhase.Idle, owner.state.value.phase)
+        owner.release()
+    }
+
     @Test fun permissionValidationCannotStartAfterStopCloseModeCountdownOrBackground() = runTest {
         for (event in listOf("ready", "failed", "stop", "close", "mode", "roundTrip", "countdown", "background")) {
             val controller = Controller(mode = CaptureMode.Video)

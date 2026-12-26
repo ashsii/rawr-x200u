@@ -8,9 +8,13 @@
 #include <tuple>
 #include <vector>
 
+#include "camera/CameraControlCapabilities.h"
 #include "camera/CameraProfileJson.h"
+#include "camera/CameraRequestCadence.h"
+#include "camera/ExposureIntent.h"
 #include "camera/SessionRecipe.h"
 #include "camera/CameraRouting.h"
+#include "color/RawrAutoExposure.h"
 #include "geometry/RawGeometry.h"
 
 using rawrcam::geometry::isSupportedRawGeometry;
@@ -101,6 +105,53 @@ PropertyReaderFn props(std::map<std::string, std::string> values) {
         const auto it = values.find(name);
         return it == values.end() ? std::string() : it->second;
     };
+}
+
+void testX200UltrawideIso() {
+    using namespace rawrcam::camera;
+    namespace ae = rawrcam::color::rawr_ae;
+    const auto& profile = builtInCameraProfile("vivo_x200_ultra");
+    for (const auto& lens : profile.lenses) {
+        CameraControlState state;
+        auto& caps = state.capabilities;
+        caps.manualExposureSupported = true;
+        caps.sensitivityMin = 72;
+        caps.sensitivityMax = 3200;
+        caps.exposureTimeMinNs = 36'260;
+        caps.exposureTimeMaxNs = 33'024'215'041;
+        caps.maxFrameDurationNs = 33'000'000'000;
+        applyLensExposureRange(caps, lens.exposure);
+        assert(caps.baseSensitivityMax() == 3200);
+        assert(caps.exposureTimeMaxNs == 33'024'215'041 && caps.maxFrameDurationNs == 33'000'000'000);
+        if (lens.lensId != "14" && lens.lensId != "H14") {
+            assert(caps.sensitivityMax == 3200 && rawrAeRequestIsoMax(caps, 1600) == 1600);
+            continue;
+        }
+        assert(caps.sensitivityMax == 12800);
+        ExposureIntent manual;
+        manual.mode = ExposureControlMode::Manual;
+        manual.iso = 12800;
+        manual.shutterNs = 30'000'000;
+        CameraCadencePolicy cadence;
+        for (bool video : {false, true}) {
+            cadence.setVideoMode(video, 30);
+            manual.restore(state, cadence);
+            assert(state.requestedSensitivity == 12800);
+        }
+        // Same light and shutter as Device Auto in the V2454DA trace. Device
+        // S and Rawr AE share this solver; neither should stop at maxAnalog.
+        ae::SolveRequest r;
+        r.limits = {caps.sensitivityMin, caps.sensitivityMax, rawrAeRequestIsoMax(caps, 3200),
+                    caps.exposureTimeMinNs, manual.shutterNs, manual.shutterNs, 2.0f};
+        r.lockedIso = manual.iso;
+        r.lockedShutterNs = manual.shutterNs;
+        r.exposure = double(manual.shutterNs) * manual.iso;
+        for (auto mode : {ae::Mode::Auto, ae::Mode::ShutterPriority, ae::Mode::IsoPriority}) {
+            r.mode = mode;
+            const auto pair = ae::solve(r);
+            assert(pair.iso == 12800 && pair.shutterNs == manual.shutterNs && pair.digitalGainEv == 0.0f);
+        }
+    }
 }
 
 void testProfileMatching() {
@@ -197,6 +248,24 @@ void testProfileMatching() {
     m = matchBuiltInProfile(props({{"ro.product.model", "V2454X"}, {"ro.vivo.product.model", "PD2454"}}));
     assert(m.profileId == "vivo_x200_ultra" && m.rule == "property:ro.vivo.product.model" && !m.verified);
     const auto x200u = builtInCameraProfile("vivo_x200_ultra");
+    // Check every X200 Ultra route both with and without fixed 60 in the AE list.
+    for (const auto& lens : x200u.lenses) {
+        CameraControlState state;
+        state.capabilities.frameRate = lens.frameRate;
+        state.capabilities.aeTargetFpsRanges = {{30, 30}, {60, 60}};
+        state.videoMode = true;
+        state.videoPreviewFps = 60;
+        assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{60, 60}));
+        state.capabilities.aeTargetFpsRanges = {{15, 30}, {30, 30}};
+        state.capabilities.manualExposureSupported = true;
+        assert(cameraCanTryVideoFps(state.capabilities, 60, true));
+        for (int recording : {0, 60}) {
+            state.recordingFps = recording;
+            assert(!cameraTargetFpsRange(state, false));
+            assert(cameraVideoFramePeriodNs(state, false) == 16'666'666);
+            assert(cameraVideoFramePeriodNs(state, true) == 16'666'666);
+        }
+    }
     // The 200 MP telephoto: 4x4 photo stream reduced to 50 MP Bayer, binned Bayer viewfinder.
     const auto f85 = routeForLens(x200u, "F85");
     assert(f85 && f85->cameraId == "5" && f85->photoStream && f85->photoStream->width == 16320);
@@ -709,6 +778,7 @@ int main() {
     testNegotiation();
     testOppoPhotoStreams();
     testEmbeddedProfiles();
+    testX200UltrawideIso();
     testProfileMatching();
     testProfiles();
     testProfileJson();

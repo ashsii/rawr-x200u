@@ -65,7 +65,7 @@ class SessionEngine {
     // aspect crop inside it (0:0 = none). 0x0 with no aspect clears the crop.
     void setVideoPreviewCropOut(uint32_t width, uint32_t height, uint32_t aspectNum = 0, uint32_t aspectDen = 0);
     // Video mode above 30 fps: frame inside the high-fps sensor mode's image area (image.cropEdgesHighFps).
-    void setVideoHighFps(bool high);
+    void setVideoModeFps(int fps);
     // Keeps the recording processing for this size (0x0 = full RAW, Open
     // Gate) built ahead of recordings. The prewarm thread builds it off the
     // engine lock and rebuilds after camera reconfiguration and recordings.
@@ -130,7 +130,8 @@ class SessionEngine {
     void setExperimentalMultiframeEnabled(bool enabled);
     void setPersistentEngineEnabled(bool enabled);
     // quadMerge: Rexture merges a quad Photo CFA lens's full-size burst as quad (prepareFullSizeBurst).
-    uint32_t prepareExperimentalMultiframe(uint32_t maxFrames, bool rextureLongFrame, bool quadMerge = false);
+    uint32_t prepareExperimentalMultiframe(uint32_t maxFrames, bool rextureLongFrame, bool quadMerge = false,
+                                           uint64_t litSinceNs = 0);
     // 0 off, 1 auto, 2 on, 3 torch.
     void setFlashMode(int mode);
     uint64_t startPreparedMultiframeCapture(rawrcam::encoding::dng::DngCaptureContext baseDng,
@@ -298,7 +299,8 @@ class SessionEngine {
     // Armed idle-preview crop output size (mu_). Zero disables.
     uint32_t videoCropOutWidth_ = 0;
     uint32_t videoCropOutHeight_ = 0;
-    bool videoHighFps_ = false;  // mu_: video mode above 30 fps frames inside the high-fps sensor mode's image area
+    int videoModeFps_ = 0;  // mu_: 0 in Photo; 60 uses the fast sensor's image area.
+    std::string videoStatsLocked();
     rawrcam::video::VideoKeptArea videoKeptAreaLocked(const rawrcam::metadata::CameraContextMetadata& m) const;
     // What Kotlin asked for (mu_); the effective crop above follows the active lens.
     uint32_t videoCropBaseWidth_ = 0;
@@ -415,6 +417,7 @@ class SessionEngine {
     // frame measures it (or it gives up). Guarded by wbPickMutex_.
     mutable std::mutex wbPickMutex_;
     bool wbPickPending_ = false;
+    uint64_t wbPickRevision_ = 0;
     float wbPickX_ = 0.5f, wbPickY_ = 0.5f;
     int wbPickFramesLeft_ = 0;
     tonemap::AdaptiveToneParams autoKeyCurve_{};

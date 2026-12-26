@@ -128,7 +128,10 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
                                            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
             rawReaderUsage_.readerCreated(
                 generation,
-                imaging::RawReaderUsageLadder::watchedUsage(profileReaderUsage_.has_value() && !profileReaderDemote_,
+                // A forced 14-bit readout that stays silent has its own fallback (camera/VivoDcg14.h); it says
+                // nothing about the reader, which the lens's own route uses next.
+                imaging::RawReaderUsageLadder::watchedUsage((profileReaderUsage_.has_value() && !profileReaderDemote_) ||
+                                                                (lastCameraContext_ && lastCameraContext_->expects14Bit),
                                                             rawFrameIngress_.requestedUsage() & kGpuUsage),
                 steadyMillis());
         }
@@ -260,6 +263,8 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
     callbacks.diagnostic = [this](const std::string& line) { recordDiagnosticLine(line); };
     auto controller = std::make_unique<rawrcam::camera::NativeCameraController>(std::move(callbacks));
     controller->setSensitivityCalibrationStore(filesDir_ + "/rawrcam_iso_calibration.txt");
+    // Keep the original path so existing exposure choices load on upgrade.
+    controller->setCaptureControlStore(filesDir_ + "/rawrcam_exposure.txt");
     controller->setStartLadderStore(filesDir_ + "/rawrcam_start_ladder.txt");
     cameraControls_.attach(std::move(controller));
     look_.start();
@@ -278,6 +283,8 @@ bool SessionEngine::setSurface(JNIEnv* env, jobject surfaceObj, int displayRotat
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!surfaceObj) {
+            if (videoModeFps_ > 30 && videoSession_.ready())
+                appendDiagnostic("VIDEO_" + std::to_string(videoModeFps_) + "_PIPELINE " + videoStatsLocked());
             videoSession_.stop();
             videoSession_.releaseProcessing();
             swapchainRenderer_.setVideoFrameSources({});
@@ -298,6 +305,8 @@ bool SessionEngine::setVideoSurface(JNIEnv* env, jobject surfaceObj, uint32_t wi
     const auto restoreFilm = [this] { look_.suppressForVideo(false); };
     try {
         if (!surfaceObj) {
+            if (videoModeFps_ > 30 && videoSession_.ready())
+                appendDiagnostic("VIDEO_" + std::to_string(videoModeFps_) + "_PIPELINE " + videoStatsLocked());
             videoSession_.stop();
             swapchainRenderer_.setVideoFrameSources({});
             restoreFilm();
@@ -367,18 +376,23 @@ void SessionEngine::applyVideoCropLocked() {
 rawrcam::video::VideoKeptArea SessionEngine::videoKeptAreaLocked(
     const rawrcam::metadata::CameraContextMetadata& m) const {
     // Above 30 fps the sensor mode can pad more edges (image.cropEdgesHighFps).
-    return rawrcam::video::contextKeptArea(realtime_.rawWidth(), realtime_.rawHeight(), m, videoHighFps_);
+    return rawrcam::video::contextKeptArea(realtime_.rawWidth(), realtime_.rawHeight(), m, videoModeFps_ > 30);
 }
 
-void SessionEngine::setVideoHighFps(bool high) {
+void SessionEngine::setVideoModeFps(int fps) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (videoHighFps_ == high) return;
-    videoHighFps_ = high;
-    realtime_.coordinator().setVideoHighFps(high);
+    const bool high = fps > 30;
+    const bool changedReadout = (videoModeFps_ > 30) != high;
+    videoModeFps_ = fps;
+    realtime_.coordinator().setVideoModeFps(fps);
+    if (!changedReadout) return;
+    videoSession_.setHighFps(high);
+    markVideoPrewarmDirty();
     if (!lastCameraContext_) return;
     const auto kept = videoKeptAreaLocked(*lastCameraContext_);
     LOGI("VIDEO_KEPT_AREA highFps=%d kept=%u,%u %ux%u", high ? 1 : 0, kept.x, kept.y, kept.width, kept.height);
     videoSession_.setKeptArea(kept);
+    if (videoCropBaseWidth_ == 0 && videoAspectNum_ != 0) applyVideoCropLocked();
 }
 
 rawrcam::geometry::SourceCropRect SessionEngine::previewVideoCropRectLocked() const {
@@ -407,6 +421,10 @@ rawrcam::geometry::SourceCropRect SessionEngine::previewVideoCropRectLocked() co
 
 std::string SessionEngine::videoStats() {
     std::lock_guard<std::mutex> lock(mu_);
+    return videoStatsLocked();
+}
+
+std::string SessionEngine::videoStatsLocked() {
     const auto timing = realtime_.timing().snapshot();
     const auto& processing = videoSession_.activeProcessingConfig();
     const auto& reasons = realtime_.coordinator().videoDropReasons();
@@ -434,6 +452,7 @@ std::string SessionEngine::videoStats() {
            ",\"rawStage\":\"" + videoSession_.rawStageMethod() + "\"" + ",\"encoderSurfaceOffered\":\"" +
            videoSession_.offeredFormats() + "\"" +
            ",\"encoderImages\":" + std::to_string(videoSession_.encoderImageCount()) +
+           ",\"encoderInputFailed\":" + (videoSession_.inputFailed() ? "true" : "false") +
            ",\"dropReasons\":{\"ingress\":" + std::to_string(ingressDrops) +
            ",\"noSlot\":" + std::to_string(reasons.noSlot) + ",\"encoderBusy\":" + std::to_string(reasons.encoderBusy) +
            ",\"presentFail\":" + std::to_string(reasons.presentFail) + ",\"pairer\":" + std::to_string(reasons.pairer) +
